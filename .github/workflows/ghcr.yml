@@ -33,12 +33,28 @@ jobs:
         run: |
           docker build -t adtyai-edge:smoke .
           docker run --rm --entrypoint /bin/bash adtyai-edge:smoke -c '
-            mkdir -p /etc/nginx/adty-edge/sites /etc/nginx/adty-edge/certs
+            mkdir -p /etc/nginx/adty-edge/sites /etc/nginx/adty-edge/certs /etc/nginx/adty-edge/http80-extra /var/www/adty-acme
             printf "listen 443;\n" > /etc/nginx/adty-edge/listen-443.conf
             printf "listen 80 default_server;\n" > /etc/nginx/adty-edge/listen-80.conf
+            printf "listen 80;\n" > /etc/nginx/adty-edge/listen-80-named.conf
             printf "map \$ssl_preread_server_name \$adty_cf_passthrough_target { default 127.0.0.1:8444; }\nmap \$ssl_preread_server_name \$adty_edge_backend { default 127.0.0.1:8444; }\n" > /etc/nginx/adty-edge/stream-map.conf
             printf "map \$host \$adty_http80_allowed { default 0; }\n" > /etc/nginx/adty-edge/http80-hosts.conf
             printf "upstream adty_origin { server 127.0.0.1:443; }\n" > /etc/nginx/adty-edge/origin-upstream.conf
+            nginx -t
+            cat > /etc/nginx/adty-edge/http80-extra/apex_example.com.conf <<EOF
+            server {
+                include /etc/nginx/adty-edge/listen-80-named.conf;
+                server_name example.com;
+                location ^~ /.well-known/acme-challenge/ {
+                    root /var/www/adty-acme;
+                    default_type text/plain;
+                    try_files \$uri =404;
+                }
+                location / {
+                    return 301 https://www.example.com\$request_uri;
+                }
+            }
+            EOF
             nginx -t
           '
 

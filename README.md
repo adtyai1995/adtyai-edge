@@ -94,10 +94,29 @@ sudo sysctl --system
 | `ORIGIN_MANIFEST_URL` | 是 | - | 源站内部边缘清单接口地址（HTTPS） |
 | `ORIGIN_CONNECT_IP` | 强烈建议 | 空 | 源站真实公网 IPv4，用于直连源站 443 绕过 Cloudflare |
 | `EDGE_TOKEN` | 是 | - | 鉴权令牌，须与源站环境变量 `ADTY_EDGE_TOKEN` 一致 |
+| `APEX_REDIRECT_HOST` | 否 | 空 | 可选：在本边缘节点本地做 301 跳转的裸域（例如 `adtyai.com`），避免大陆访问裸域在 Cloudflare 卡顿 |
+| `APEX_REDIRECT_TARGET` | 否 | `https://www.<APEX_REDIRECT_HOST>` | 裸域 301 跳转目标（仅填 `https://<主机名>`，例如 `https://www.adtyai.com`） |
+| `APEX_ACME_EMAIL` | 否 | 空 | Let's Encrypt 续期提醒邮箱（留空则匿名注册） |
 | `SYNC_INTERVAL` | 否 | `60` | 轮询源站清单间隔（秒） |
 | `ENABLE_IPV6` | 否 | `auto` | `auto` 自动探测宿主机 IPv6；设为 `0` 强制仅监听 IPv4 |
 | `CERT_RETENTION_DAYS` | 否 | `7` | 已下线证书在容器内的保留天数 |
 | `ALLOW_MASS_DROP` | 否 | `0` | 设为 `1` 可临时绕过域名数量骤降 50% 保护 |
+
+## 可选：裸域秒跳 `www`（例如 `adtyai.com -> https://www.adtyai.com`）
+
+当主站裸域仍在 Cloudflare 托管（例如需要保留 `api.<域名>` 的 Cloudflare 小云朵和 `MX` 邮箱记录）时，大陆用户直接输入不带 `www.` 的裸域会在 Cloudflare 301 跳转处耗费数秒至十几秒。本镜像内置了基于 **80 端口 HTTP-01** 的裸域自动签发/续期与 0 回源 301 跳转，**完全不触碰 Cloudflare `_acme-challenge` DNS**（不会与 Cloudflare Universal SSL 冲突）：
+
+1. 在香港节点的 `.env` 中追加：
+   ```env
+   APEX_REDIRECT_HOST=adtyai.com
+   APEX_REDIRECT_TARGET=https://www.adtyai.com
+   ```
+2. 更新并重启容器（`compose.yaml` 已挂载 `adtyai-edge-acme:/etc/letsencrypt` 持久化卷避免重复签发触发限频）：
+   ```bash
+   docker compose pull && docker compose up -d
+   ```
+3. 在 Cloudflare 该域名 DNS 中，将根域 `@` 从橙云代理改为 **灰云 `CNAME -> cn.adtyaicf.top`**（Cloudflare 根域支持 CNAME 展平，与 `MX` 邮箱记录完全不冲突；`api.*` 等子域保持不变）。
+4. 容器会在 60 秒内自动探测 80 端口连通性并通过 `certbot --webroot` 签发 Let's Encrypt 证书，随后热重载 Nginx 启用 `https://<裸域>` 的本地 301 跳转（到期前 30 天自动续期）。
 
 ## 换机流程（零停机）
 

@@ -14,7 +14,7 @@ if [ -z "${EDGE_TOKEN:-}" ]; then
     exit 1
 fi
 
-mkdir -p "${CONF_DIR}/sites" "${CONF_DIR}/certs" /var/cache/nginx/adty-static /var/cache/nginx/adty-assets
+mkdir -p "${CONF_DIR}/sites" "${CONF_DIR}/certs" "${CONF_DIR}/http80-extra" /var/www/adty-acme /var/cache/nginx/adty-static /var/cache/nginx/adty-assets
 chown -R nginx:nginx /var/cache/nginx/adty-static /var/cache/nginx/adty-assets
 
 # Detect IPv6 availability safely (many budget VPS hosts disable IPv6 at kernel level).
@@ -36,9 +36,11 @@ esac
 if [ "${USE_IPV6}" = "1" ]; then
     printf 'listen 443;\nlisten [::]:443;\n' > "${CONF_DIR}/listen-443.conf"
     printf 'listen 80 default_server;\nlisten [::]:80 default_server;\n' > "${CONF_DIR}/listen-80.conf"
+    printf 'listen 80;\nlisten [::]:80;\n' > "${CONF_DIR}/listen-80-named.conf"
 else
     printf 'listen 443;\n' > "${CONF_DIR}/listen-443.conf"
     printf 'listen 80 default_server;\n' > "${CONF_DIR}/listen-80.conf"
+    printf 'listen 80;\n' > "${CONF_DIR}/listen-80-named.conf"
 fi
 
 # Bootstrap safe fail-closed placeholder snippets so nginx -t passes before first manifest sync.
@@ -82,6 +84,15 @@ fi
 nginx -t
 nginx -g "daemon off;" &
 NGINX_PID=$!
+
+# If edge-local apex redirect is configured, trigger one immediate sync after Nginx binds port 80
+# so HTTP-01 certificate issuance can proceed right away instead of waiting for SYNC_INTERVAL.
+if [ -n "${APEX_REDIRECT_HOST:-}" ]; then
+    sleep 1
+    if ! python3 /opt/adtyai-edge/sync-edge.py; then
+        echo "adty-edge: post-boot apex sync failed; will retry on periodic sync" >&2
+    fi
+fi
 
 cleanup() {
     echo "adty-edge: shutting down Nginx (pid ${NGINX_PID})..."

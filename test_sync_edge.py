@@ -166,6 +166,229 @@ class SyncEdgeTests(unittest.TestCase):
                 with self.assertRaises(sync_edge.SyncError):
                     sync_edge.run_sync(cfg)
 
+    def test_render_apex_redirect_before_and_after_cert(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cert_root = root / "letsencrypt" / "live"
+            webroot = root / "acme-webroot"
+            cfg = self._make_cfg(
+                root,
+                apex_redirect_host="adtyai.com",
+                apex_redirect_target="",
+                apex_cert_root=cert_root,
+                apex_webroot=webroot,
+            )
+            manifest = {
+                "version": "v1",
+                "edge_mainland_enabled": True,
+                "platform_root_domains": ["adtyai-fz.top"],
+                "fallback_origin": "origin.adtyaicf.top",
+                "cloudflare_cname_target": "edge.adtyaicf.top",
+                "wildcard_certs": [],
+                "custom_domains": [],
+            }
+
+            # Before cert exists: HTTP-80 ACME + 301 is emitted, HTTPS 443 block is NOT emitted yet.
+            files, _, _ = sync_edge.render_configs(manifest, cfg, root / "certs")
+            self.assertIn("http80-extra/apex_adtyai.com.conf", files)
+            self.assertNotIn("sites/apex_adtyai.com.conf", files)
+            self.assertNotIn("adtyai.com 127.0.0.1:8443;", files["stream-map.conf"])
+            http80_conf = files["http80-extra/apex_adtyai.com.conf"]
+            self.assertIn("server_name adtyai.com;", http80_conf)
+            self.assertIn("/.well-known/acme-challenge/", http80_conf)
+            self.assertIn("return 301 https://www.adtyai.com$request_uri;", http80_conf)
+
+            # Once cert exists: HTTPS 301 server block and stream map entry are emitted.
+            live_dir = cert_root / "adtyai.com"
+            live_dir.mkdir(parents=True)
+            (live_dir / "fullchain.pem").write_text(
+                "-----BEGIN CERTIFICATE-----\nAPEX\n-----END CERTIFICATE-----\n",
+                encoding="utf-8",
+            )
+            (live_dir / "privkey.pem").write_text(
+                "-----BEGIN PRIVATE KEY-----\nAPEXKEY\n-----END PRIVATE KEY-----\n",
+                encoding="utf-8",
+            )
+
+            files2, _, _ = sync_edge.render_configs(manifest, cfg, root / "certs")
+            self.assertIn("adtyai.com 127.0.0.1:8443;", files2["stream-map.conf"])
+            self.assertIn("sites/apex_adtyai.com.conf", files2)
+            apex_https = files2["sites/apex_adtyai.com.conf"]
+            self.assertIn("server_name adtyai.com;", apex_https)
+            self.assertIn("if ($host != $ssl_server_name)", apex_https)
+            self.assertIn("return 301 https://www.adtyai.com$request_uri;", apex_https)
+            self.assertNotIn("ssl http2", apex_https)
+
+    def test_apex_target_validation_rejects_loop_and_invalid_url(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cfg_loop = self._make_cfg(
+                root,
+                apex_redirect_host="adtyai.com",
+                apex_redirect_target="https://adtyai.com",
+            )
+            with self.assertRaises(sync_edge.SyncError):
+                sync_edge.normalize_apex_redirect(cfg_loop)
+
+            cfg_http = self._make_cfg(
+                root,
+                apex_redirect_host="adtyai.com",
+                apex_redirect_target="http://www.adtyai.com",
+            )
+            with self.assertRaises(sync_edge.SyncError):
+                sync_edge.normalize_apex_redirect(cfg_http)
+
+            cfg_path = self._make_cfg(
+                root,
+                apex_redirect_host="adtyai.com",
+                apex_redirect_target="https://www.adtyai.com/foo",
+            )
+            with self.assertRaises(sync_edge.SyncError):
+                sync_edge.normalize_apex_redirect(cfg_path)
+
+    def test_apex_skipped_when_already_in_manifest_custom_domains(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cfg = self._make_cfg(
+                root,
+                apex_redirect_host="www.adtyai.com",
+                apex_redirect_target="https://alt.adtyai.com",
+            )
+            manifest = {
+                "version": "v1",
+                "edge_mainland_enabled": True,
+                "platform_root_domains": [],
+                "fallback_origin": "origin.adtyaicf.top",
+                "cloudflare_cname_target": "edge.adtyaicf.top",
+                "wildcard_certs": [],
+                "custom_domains": [
+                    {
+                        "hostname": "www.adtyai.com",
+                        "mode": "serve",
+                        "action": "passthrough_cf",
+                    }
+                ],
+            }
+            files, _, _ = sync_edge.render_configs(manifest, cfg, root / "certs")
+            self.assertNotIn("http80-extra/apex_www.adtyai.com.conf", files)
+            self.assertNotIn("sites/apex_www.adtyai.com.conf", files)
+
+    def test_apply_rollback_restores_http80_extra_and_prunes_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "sites").mkdir(parents=True)
+            (root / "http80-extra").mkdir(parents=True)
+            (root / "http80-extra" / "old_apex.conf").write_text("OLD_APEX\n", encoding="utf-8")
+            cfg = self._make_cfg(root)
+
+            failed = mock.Mock(returncode=1, stderr="syntax error", stdout="")
+            with mock.patch.object(sync_edge.subprocess, "run", return_value=failed):
+                with self.assertRaises(sync_edge.SyncError):
+                    sync_edge.apply_and_reload(
+                        cfg,
+                        {
+                            "stream-map.conf": "S\n",
+                            "http80-hosts.conf": "H\n",
+                            "origin-upstream.conf": "U\n",
+                            "http80-extra/new_apex.conf": "NEW_APEX\n",
+                        },
+                        {},
+                    )
+
+            self.assertTrue((root / "http80-extra" / "old_apex.conf").exists())
+            self.assertFalse((root / "http80-extra" / "new_apex.conf").exists())
+
+            ok = mock.Mock(returncode=0, stderr="", stdout="")
+            with mock.patch.object(sync_edge.subprocess, "run", return_value=ok):
+                sync_edge.apply_and_reload(
+                    cfg,
+                    {
+                        "stream-map.conf": "S\n",
+                        "http80-hosts.conf": "H\n",
+                        "origin-upstream.conf": "U\n",
+                    },
+                    {},
+                )
+            self.assertFalse((root / "http80-extra" / "old_apex.conf").exists())
+
+    def test_ensure_apex_cert_skips_when_probe_not_ready_and_reloads_when_issued(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cert_root = root / "letsencrypt" / "live"
+            webroot = root / "acme-webroot"
+            cfg = self._make_cfg(
+                root,
+                apex_redirect_host="adtyai.com",
+                apex_redirect_target="https://www.adtyai.com",
+                apex_cert_root=cert_root,
+                apex_webroot=webroot,
+            )
+
+            # When DNS still points to Cloudflare, certbot must NOT be invoked.
+            with mock.patch.object(
+                sync_edge,
+                "probe_apex_http01_readiness",
+                return_value=(False, "Server=cloudflare"),
+            ), mock.patch.object(sync_edge.subprocess, "run") as run_mock:
+                self.assertFalse(sync_edge.ensure_apex_cert(cfg, now=1000.0))
+                run_mock.assert_not_called()
+
+            # When probe passes and certbot issues a cert during run_sync, Nginx is re-rendered
+            # and reloaded even if origin manifest previously returned 304.
+            manifest = {
+                "version": "v1",
+                "edge_mainland_enabled": True,
+                "platform_root_domains": [],
+                "fallback_origin": "origin.adtyaicf.top",
+                "cloudflare_cname_target": "edge.adtyaicf.top",
+                "wildcard_certs": [],
+                "custom_domains": [],
+            }
+            initial_fp = sync_edge.compute_apex_fingerprint(cfg)
+            sync_edge.save_state(
+                root / ".manifest-state.json",
+                {
+                    "etag": '"v1"',
+                    "version": "v1",
+                    "domain_count": 0,
+                    "apex_fingerprint": initial_fp,
+                    "synced_at": 900,
+                },
+            )
+
+            def fake_certbot(cmd: list[str], **_kwargs: object) -> mock.Mock:
+                if cmd and cmd[0] == "certbot":
+                    live_dir = cert_root / "adtyai.com"
+                    live_dir.mkdir(parents=True, exist_ok=True)
+                    (live_dir / "fullchain.pem").write_text(
+                        "-----BEGIN CERTIFICATE-----\nISSUED\n-----END CERTIFICATE-----\n",
+                        encoding="utf-8",
+                    )
+                    (live_dir / "privkey.pem").write_text(
+                        "-----BEGIN PRIVATE KEY-----\nISSUEDKEY\n-----END PRIVATE KEY-----\n",
+                        encoding="utf-8",
+                    )
+                return mock.Mock(returncode=0, stderr="", stdout="")
+
+            fetch_responses = [(304, '"v1"', None), (200, '"v1"', manifest)]
+            with mock.patch.object(
+                sync_edge, "fetch_manifest", side_effect=fetch_responses
+            ) as fetch_mock, mock.patch.object(
+                sync_edge,
+                "probe_apex_http01_readiness",
+                return_value=(True, "verified"),
+            ), mock.patch.object(sync_edge.subprocess, "run", side_effect=fake_certbot):
+                result = sync_edge.run_sync(cfg, reload_nginx=True)
+
+            self.assertEqual(result, "updated")
+            self.assertEqual(fetch_mock.call_count, 2)
+            self.assertEqual(fetch_mock.call_args_list[1].kwargs.get("etag"), "")
+            self.assertTrue((root / "sites" / "apex_adtyai.com.conf").exists())
+            self.assertIn(
+                "adtyai.com 127.0.0.1:8443;",
+                (root / "stream-map.conf").read_text(encoding="utf-8"),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

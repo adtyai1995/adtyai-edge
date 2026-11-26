@@ -11,11 +11,13 @@ ENV EDGE_CONF_DIR=/etc/nginx/adty-edge \
 
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends python3 ca-certificates curl; \
+    apt-get install -y --no-install-recommends python3 ca-certificates curl certbot openssl; \
     rm -rf /var/lib/apt/lists/*; \
     mkdir -p /opt/adtyai-edge \
              /etc/nginx/adty-edge/sites \
              /etc/nginx/adty-edge/certs \
+             /etc/nginx/adty-edge/http80-extra \
+             /var/www/adty-acme \
              /var/cache/nginx/adty-static \
              /var/cache/nginx/adty-assets; \
     curl -fsSL https://developers.cloudflare.com/ssl/static/origin_ca_rsa_root.pem \
