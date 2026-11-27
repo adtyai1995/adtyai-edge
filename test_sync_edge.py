@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import pathlib
+import re
+import stat
 import tempfile
 import unittest
 from unittest import mock
@@ -80,10 +83,13 @@ class SyncEdgeTests(unittest.TestCase):
             self.assertNotIn("custom_pending.example.com", certs)
 
             stream_map = files["stream-map.conf"]
-            self.assertIn("~*^api-s[0-9]+\\.adtyai\\-fz\\.top$ 127.0.0.1:8444;", stream_map)
+            self.assertIn("~*^api-s[0-9]+(-[0-9]+)?\\.adtyai\\-fz\\.top$ 127.0.0.1:8444;", stream_map)
             self.assertIn("www.adtyai.com 127.0.0.1:8443;", stream_map)
             self.assertIn("shop.example.com 127.0.0.1:8443;", stream_map)
             self.assertIn("pending.example.com 127.0.0.1:8445;", stream_map)
+
+            http80_hosts = files["http80-hosts.conf"]
+            self.assertIn("~*^api-s[0-9]+(-[0-9]+)?\\.adtyai\\-fz\\.top$ 0;", http80_hosts)
 
             main_conf = files["sites/custom_www.adtyai.com.conf"]
             self.assertIn('set $adty_origin_sni "www.adtyai.com";', main_conf)
@@ -94,6 +100,10 @@ class SyncEdgeTests(unittest.TestCase):
 
             wildcard_conf = files["sites/wildcard_adtyai-fz.top.conf"]
             self.assertIn('set $adty_origin_sni "origin.adtyaicf.top";', wildcard_conf)
+            self.assertIn(
+                "server_name ~^(?!api-s[0-9]+(-[0-9]+)?\\.)[a-z0-9-]+\\.adtyai\\-fz\\.top$;",
+                wildcard_conf,
+            )
 
             upstream_conf = files["origin-upstream.conf"]
             self.assertIn("server 198.51.100.10:443 max_conns=200;", upstream_conf)
@@ -388,6 +398,218 @@ class SyncEdgeTests(unittest.TestCase):
                 "adtyai.com 127.0.0.1:8443;",
                 (root / "stream-map.conf").read_text(encoding="utf-8"),
             )
+
+    def test_collision_suffixed_api_subdomain_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cfg = self._make_cfg(root)
+            manifest = {
+                "version": "v1",
+                "edge_mainland_enabled": True,
+                "platform_root_domains": ["adtyai-fz.top"],
+                "fallback_origin": "origin.adtyaicf.top",
+                "cloudflare_cname_target": "edge.adtyaicf.top",
+                "wildcard_certs": [
+                    {
+                        "root_domain": "adtyai-fz.top",
+                        "cert_pem": "-----BEGIN CERTIFICATE-----\nWILD\n-----END CERTIFICATE-----",
+                        "key_pem": "-----BEGIN EC PRIVATE KEY-----\nWILDKEY\n-----END EC PRIVATE KEY-----",
+                    }
+                ],
+                "custom_domains": [],
+            }
+            files, _, _ = sync_edge.render_configs(manifest, cfg, root / "certs")
+
+            stream_match = re.search(r"~\*(\^api-s[^\s]+)\s+127\.0\.0\.1:8444;", files["stream-map.conf"])
+            http80_match = re.search(r"~\*(\^api-s[^\s]+)\s+0;", files["http80-hosts.conf"])
+            server_match = re.search(
+                r"server_name\s+~(\^\(\?!api-s[^\s;]+);",
+                files["sites/wildcard_adtyai-fz.top.conf"],
+            )
+            self.assertIsNotNone(stream_match)
+            self.assertIsNotNone(http80_match)
+            self.assertIsNotNone(server_match)
+            assert stream_match and http80_match and server_match
+
+            stream_reject_re = re.compile(stream_match.group(1), re.IGNORECASE)
+            http80_reject_re = re.compile(http80_match.group(1), re.IGNORECASE)
+            wildcard_server_re = re.compile(server_match.group(1))
+
+            for blocked_host in (
+                "api-s1.adtyai-fz.top",
+                "api-s1-1.adtyai-fz.top",
+                "api-s42-9.adtyai-fz.top",
+            ):
+                self.assertIsNotNone(stream_reject_re.search(blocked_host), blocked_host)
+                self.assertIsNotNone(http80_reject_re.search(blocked_host), blocked_host)
+                self.assertIsNone(wildcard_server_re.search(blocked_host), blocked_host)
+
+            for allowed_host in (
+                "shop.adtyai-fz.top",
+                "s1.adtyai-fz.top",
+                "api-docs.adtyai-fz.top",
+                "api-s1-shop.adtyai-fz.top",
+            ):
+                self.assertIsNone(stream_reject_re.search(allowed_host), allowed_host)
+                self.assertIsNone(http80_reject_re.search(allowed_host), allowed_host)
+                self.assertIsNotNone(wildcard_server_re.search(allowed_host), allowed_host)
+
+    def test_apply_rollback_restores_certs_on_nginx_test_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            certs_dir = root / "certs"
+            (root / "sites").mkdir(parents=True)
+            (root / "http80-extra").mkdir(parents=True)
+            certs_dir.mkdir(parents=True)
+            (root / "stream-map.conf").write_text("OLD_STREAM\n", encoding="utf-8")
+            (root / "sites" / "old.conf").write_text("OLD_SITE\n", encoding="utf-8")
+            (root / "http80-extra" / "old_apex.conf").write_text("OLD_APEX\n", encoding="utf-8")
+            (certs_dir / "old_site.pem").write_text("OLD_CERT_PEM\n", encoding="utf-8")
+            (certs_dir / "old_site.key").write_text("OLD_CERT_KEY\n", encoding="utf-8")
+            (certs_dir / "shared.pem").write_text("OLD_SHARED_PEM\n", encoding="utf-8")
+            (certs_dir / "shared.key").write_text("OLD_SHARED_KEY\n", encoding="utf-8")
+            os.chmod(certs_dir / "old_site.key", 0o600)
+            os.chmod(certs_dir / "shared.key", 0o600)
+            cfg = self._make_cfg(root)
+
+            failed = mock.Mock(returncode=1, stderr="bad cert or syntax", stdout="")
+            with mock.patch.object(sync_edge.subprocess, "run", return_value=failed):
+                with self.assertRaisesRegex(sync_edge.SyncError, "nginx -t failed; rolled back"):
+                    sync_edge.apply_and_reload(
+                        cfg,
+                        {
+                            "stream-map.conf": "NEW_STREAM\n",
+                            "http80-hosts.conf": "NEW_HTTP\n",
+                            "origin-upstream.conf": "NEW_UPSTREAM\n",
+                            "sites/new.conf": "NEW_SITE\n",
+                            "http80-extra/new_apex.conf": "NEW_APEX\n",
+                        },
+                        {
+                            "shared": ("NEW_SHARED_PEM\n", "NEW_SHARED_KEY\n"),
+                            "new_site": ("NEW_CERT_PEM\n", "NEW_CERT_KEY\n"),
+                        },
+                    )
+
+            self.assertEqual((root / "stream-map.conf").read_text(encoding="utf-8"), "OLD_STREAM\n")
+            self.assertTrue((root / "sites" / "old.conf").exists())
+            self.assertFalse((root / "sites" / "new.conf").exists())
+            self.assertTrue((root / "http80-extra" / "old_apex.conf").exists())
+            self.assertFalse((root / "http80-extra" / "new_apex.conf").exists())
+            self.assertEqual((certs_dir / "old_site.pem").read_text(encoding="utf-8"), "OLD_CERT_PEM\n")
+            self.assertEqual((certs_dir / "old_site.key").read_text(encoding="utf-8"), "OLD_CERT_KEY\n")
+            self.assertEqual((certs_dir / "shared.pem").read_text(encoding="utf-8"), "OLD_SHARED_PEM\n")
+            self.assertEqual((certs_dir / "shared.key").read_text(encoding="utf-8"), "OLD_SHARED_KEY\n")
+            self.assertFalse((certs_dir / "new_site.pem").exists())
+            self.assertFalse((certs_dir / "new_site.key").exists())
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE((certs_dir / "old_site.key").stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE((certs_dir / "shared.key").stat().st_mode), 0o600)
+
+    def test_apply_rollback_on_nginx_reload_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            certs_dir = root / "certs"
+            (root / "sites").mkdir(parents=True)
+            (root / "http80-extra").mkdir(parents=True)
+            certs_dir.mkdir(parents=True)
+            (root / "stream-map.conf").write_text("OLD_STREAM\n", encoding="utf-8")
+            (root / "http80-hosts.conf").write_text("OLD_HTTP\n", encoding="utf-8")
+            (root / "origin-upstream.conf").write_text("OLD_UPSTREAM\n", encoding="utf-8")
+            (root / "sites" / "old.conf").write_text("OLD_SITE\n", encoding="utf-8")
+            (root / "http80-extra" / "old_apex.conf").write_text("OLD_APEX\n", encoding="utf-8")
+            (certs_dir / "old_site.pem").write_text("OLD_CERT_PEM\n", encoding="utf-8")
+            (certs_dir / "old_site.key").write_text("OLD_CERT_KEY\n", encoding="utf-8")
+            (certs_dir / "shared.pem").write_text("OLD_SHARED_PEM\n", encoding="utf-8")
+            (certs_dir / "shared.key").write_text("OLD_SHARED_KEY\n", encoding="utf-8")
+            os.chmod(certs_dir / "old_site.key", 0o600)
+            os.chmod(certs_dir / "shared.key", 0o600)
+            cfg = self._make_cfg(root)
+
+            test_ok = mock.Mock(returncode=0, stderr="", stdout="")
+            reload_fail = mock.Mock(returncode=1, stderr="signal process failed", stdout="")
+            with mock.patch.object(
+                sync_edge.subprocess, "run", side_effect=[test_ok, reload_fail]
+            ) as run_mock:
+                with self.assertRaisesRegex(sync_edge.SyncError, "nginx reload failed; rolled back"):
+                    sync_edge.apply_and_reload(
+                        cfg,
+                        {
+                            "stream-map.conf": "NEW_STREAM\n",
+                            "http80-hosts.conf": "NEW_HTTP\n",
+                            "origin-upstream.conf": "NEW_UPSTREAM\n",
+                            "sites/new.conf": "NEW_SITE\n",
+                            "http80-extra/new_apex.conf": "NEW_APEX\n",
+                        },
+                        {
+                            "shared": ("NEW_SHARED_PEM\n", "NEW_SHARED_KEY\n"),
+                            "new_site": ("NEW_CERT_PEM\n", "NEW_CERT_KEY\n"),
+                        },
+                        reload_nginx=True,
+                    )
+
+            self.assertEqual(run_mock.call_count, 2)
+            self.assertEqual(run_mock.call_args_list[0][0][0], ["nginx", "-t"])
+            self.assertEqual(run_mock.call_args_list[1][0][0], ["nginx", "-s", "reload"])
+            self.assertEqual((root / "stream-map.conf").read_text(encoding="utf-8"), "OLD_STREAM\n")
+            self.assertEqual((root / "http80-hosts.conf").read_text(encoding="utf-8"), "OLD_HTTP\n")
+            self.assertEqual(
+                (root / "origin-upstream.conf").read_text(encoding="utf-8"), "OLD_UPSTREAM\n"
+            )
+            self.assertTrue((root / "sites" / "old.conf").exists())
+            self.assertFalse((root / "sites" / "new.conf").exists())
+            self.assertTrue((root / "http80-extra" / "old_apex.conf").exists())
+            self.assertFalse((root / "http80-extra" / "new_apex.conf").exists())
+            self.assertEqual((certs_dir / "old_site.pem").read_text(encoding="utf-8"), "OLD_CERT_PEM\n")
+            self.assertEqual((certs_dir / "old_site.key").read_text(encoding="utf-8"), "OLD_CERT_KEY\n")
+            self.assertEqual((certs_dir / "shared.pem").read_text(encoding="utf-8"), "OLD_SHARED_PEM\n")
+            self.assertEqual((certs_dir / "shared.key").read_text(encoding="utf-8"), "OLD_SHARED_KEY\n")
+            self.assertFalse((certs_dir / "new_site.pem").exists())
+            self.assertFalse((certs_dir / "new_site.key").exists())
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE((certs_dir / "old_site.key").stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE((certs_dir / "shared.key").stat().st_mode), 0o600)
+
+    def test_static_nginx_and_origin_proxy_security_and_container_invariants(self) -> None:
+        repo_root = MODULE_PATH.parent
+        nginx_conf = (repo_root / "nginx.conf").read_text(encoding="utf-8")
+        origin_proxy_conf = (repo_root / "origin-proxy.conf").read_text(encoding="utf-8")
+
+        # Reset-password query redaction in nginx.conf while preserving containerized Nginx 1.26 settings.
+        self.assertIn("map $uri $adty_log_request {", nginx_conf)
+        self.assertIn('/user/reset   "$request_method $uri $server_protocol";', nginx_conf)
+        self.assertIn('/user/reset/  "$request_method $uri $server_protocol";', nginx_conf)
+        self.assertIn('"$adty_log_request"', nginx_conf)
+        self.assertNotIn('"$request"', nginx_conf)
+        for container_directive in (
+            "user nginx;",
+            "http2 on;",
+            "error_log /dev/stderr warn;",
+            "access_log /dev/stdout adty_edge;",
+            "include /etc/nginx/adty-edge/listen-443.conf;",
+            "include /etc/nginx/adty-edge/listen-80.conf;",
+            "include /etc/nginx/adty-edge/http80-extra/*.conf;",
+        ):
+            self.assertIn(container_directive, nginx_conf)
+
+        # Prefix internal endpoint blocking + PWA icon caching while preserving origin-ca-bundle.pem & depth 3.
+        self.assertIn("location ^~ /api/adty/internal/ {", origin_proxy_conf)
+        self.assertNotIn("location = /api/adty/internal/", origin_proxy_conf)
+        for pwa_icon in (
+            r"android-chrome-192x192\.png",
+            r"android-chrome-512x512\.png",
+            r"maskable-512x512\.png",
+            r"mstile-150x150\.png",
+        ):
+            self.assertIn(pwa_icon, origin_proxy_conf)
+        self.assertEqual(
+            origin_proxy_conf.count(
+                "proxy_ssl_trusted_certificate /etc/nginx/adty-edge/origin-ca-bundle.pem;"
+            ),
+            6,
+        )
+        self.assertEqual(origin_proxy_conf.count("proxy_ssl_verify_depth 3;"), 6)
+        self.assertNotIn("cloudflare-origin-ca.pem", origin_proxy_conf)
+        self.assertNotIn("proxy_ssl_verify_depth 2;", origin_proxy_conf)
 
 
 if __name__ == "__main__":
