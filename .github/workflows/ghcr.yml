@@ -11,36 +11,48 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
-  test-and-publish:
+  test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
       - name: Run Python unit tests
         run: python3 -m unittest discover -s . -p "test_*.py" -v
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
 
       - name: Smoke test container Nginx bootstrap
         run: |
           docker build -t adtyai-edge:smoke .
           docker run --rm --entrypoint /bin/bash adtyai-edge:smoke -c '
+            set -euo pipefail
             mkdir -p /etc/nginx/adty-edge/sites /etc/nginx/adty-edge/certs /etc/nginx/adty-edge/http80-extra /var/www/adty-acme
             printf "listen 443;\n" > /etc/nginx/adty-edge/listen-443.conf
             printf "listen 80 default_server;\n" > /etc/nginx/adty-edge/listen-80.conf
             printf "listen 80;\n" > /etc/nginx/adty-edge/listen-80-named.conf
             printf "map \$ssl_preread_server_name \$adty_cf_passthrough_target { default 127.0.0.1:8444; }\nmap \$ssl_preread_server_name \$adty_edge_backend { default 127.0.0.1:8444; }\n" > /etc/nginx/adty-edge/stream-map.conf
             printf "map \$host \$adty_http80_allowed { default 0; }\n" > /etc/nginx/adty-edge/http80-hosts.conf
-            printf "upstream adty_origin { server 127.0.0.1:443; }\n" > /etc/nginx/adty-edge/origin-upstream.conf
+            printf "upstream adty_origin { server 127.0.0.1:443; keepalive 32; }\n" > /etc/nginx/adty-edge/origin-upstream.conf
             nginx -t
+            openssl req -x509 -newkey rsa:2048 -nodes -keyout /etc/nginx/adty-edge/certs/smoke.key -out /etc/nginx/adty-edge/certs/smoke.pem -days 1 -subj "/CN=smoke.example.com" >/dev/null 2>&1
+            cat > /etc/nginx/adty-edge/sites/smoke.conf <<EOF
+            server {
+                listen 127.0.0.1:8443 ssl proxy_protocol;
+                server_name smoke.example.com;
+                ssl_certificate     /etc/nginx/adty-edge/certs/smoke.pem;
+                ssl_certificate_key /etc/nginx/adty-edge/certs/smoke.key;
+                ssl_protocols       TLSv1.2 TLSv1.3;
+                ssl_session_cache   shared:ADTY_SSL:16m;
+                ssl_session_timeout 1d;
+                ssl_session_tickets off;
+                set \$adty_origin_sni "origin.example.com";
+                set \$adty_allow_partner_docs 0;
+                include /etc/nginx/adty-edge/origin-proxy.conf;
+            }
+            EOF
             cat > /etc/nginx/adty-edge/http80-extra/apex_example.com.conf <<EOF
             server {
                 include /etc/nginx/adty-edge/listen-80-named.conf;
@@ -56,11 +68,30 @@ jobs:
             }
             EOF
             nginx -t
+            ! command -v curl >/dev/null 2>&1
+            grep -q "BEGIN CERTIFICATE" /etc/nginx/adty-edge/cloudflare-origin-ca-rsa.pem
+            grep -q "BEGIN CERTIFICATE" /etc/nginx/adty-edge/cloudflare-origin-ca-ecc.pem
           '
 
+  publish:
+    needs: [test]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
       - name: Log in to GitHub Container Registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c99871dec2022cc055c062a10cc1a1310835ceb4 # v4.3.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -68,7 +99,7 @@ jobs:
 
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
@@ -77,8 +108,7 @@ jobs:
             type=semver,pattern={{version}}
 
       - name: Build and push multi-arch image
-        if: github.event_name != 'pull_request'
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64

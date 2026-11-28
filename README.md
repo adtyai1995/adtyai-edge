@@ -7,9 +7,9 @@ ADTY AI 中国大陆首页加速无状态香港边缘节点（Stateless Hong Kon
 ## 特性
 
 - **完全无状态**：不挂载数据卷、不保存持久数据；容器删掉或换一台新香港 VPS，3 行配置启动即自动恢复全部主站/分站网站证书与路由。
-- **零信任严格回源**：内置系统 CA + Cloudflare Origin CA 根证书组合包（`origin-ca-bundle.pem`），同时支持回源校验 Cloudflare Origin CA 与 Let's Encrypt 源站证书（`proxy_ssl_verify on`）。
+- **零信任严格回源**：离线打包系统 CA + Cloudflare Origin CA **RSA / ECC 双根证书**组合包（`origin-ca-bundle.pem`），同时支持回源校验 Cloudflare Origin CA（RSA/ECC）与 Let's Encrypt 源站证书（`proxy_ssl_verify on`）。
 - **SNI 精准分流**：
-  - 网站域名（主站可选网站域名、平台泛域名、已签发边缘证书的自定义网站域名）→ 本机 TLS 终结 + `/static/`、`/docs/assets/` 30 天跨站共享缓存 + `/uploads/site-assets/` 与 `/docs/` 按 Host 缓存。
+  - 网站域名（主站可选网站域名、平台泛域名或在营子域白名单、已签发边缘证书的自定义网站域名）→ 本机 TLS 终结 + `/static/` 30 天跨站共享缓存 + `/docs/assets/`、`/uploads/site-assets/` 与 `/docs/` 按 `$host` 严格隔离缓存（屏蔽非主站合伙人文档泄露路径）。
   - 证书尚未就绪的网站域名 → 原始 TLS 流透传 Cloudflare（不中断访问）。
   - 未知域名与全部 API 域名（`api-sN.*` 等）→ `ssl_reject_handshake` 直接拒绝，绝不暴露源站也不代理 AI API。
 - **热重载与防误删保护**：每分钟通过 `ETag / 304` 增量拉取清单，变更后先执行 `nginx -t` 校验，失败自动回滚到上一份可用配置，并具备大规模域名骤降保护。
@@ -94,7 +94,7 @@ sudo sysctl --system
 | `ORIGIN_MANIFEST_URL` | 是 | - | 源站内部边缘清单接口地址（HTTPS） |
 | `ORIGIN_CONNECT_IP` | 强烈建议 | 空 | 源站真实公网 IPv4，用于直连源站 443 绕过 Cloudflare |
 | `EDGE_TOKEN` | 是 | - | 鉴权令牌，须与源站环境变量 `ADTY_EDGE_TOKEN` 一致 |
-| `APEX_REDIRECT_HOST` | 否 | 空 | 可选：在本边缘节点本地做 301 跳转的裸域（例如 `adtyai.com`），避免大陆访问裸域在 Cloudflare 卡顿 |
+| `APEX_REDIRECT_HOST` | 否 | 空 | 可选：在本边缘节点本地做 301 跳转的裸域（例如 `adtyai.com`），避免大陆访问裸域在 Cloudflare 卡顿。**仅适用于单香港节点 HTTP-01 签发场景**（多节点约束见下文） |
 | `APEX_REDIRECT_TARGET` | 否 | `https://www.<APEX_REDIRECT_HOST>` | 裸域 301 跳转目标（仅填 `https://<主机名>`，例如 `https://www.adtyai.com`） |
 | `APEX_ACME_EMAIL` | 否 | 空 | Let's Encrypt 续期提醒邮箱（留空则匿名注册） |
 | `SYNC_INTERVAL` | 否 | `60` | 轮询源站清单间隔（秒） |
@@ -117,6 +117,8 @@ sudo sysctl --system
    ```
 3. 在 Cloudflare 该域名 DNS 中，将根域 `@` 从橙云代理改为 **灰云 `CNAME -> cn.adtyaicf.top`**（Cloudflare 根域支持 CNAME 展平，与 `MX` 邮箱记录完全不冲突；`api.*` 等子域保持不变）。
 4. 容器会在 60 秒内自动探测 80 端口连通性并通过 `certbot --webroot` 签发 Let's Encrypt 证书，随后热重载 Nginx 启用 `https://<裸域>` 的本地 301 跳转（到期前 30 天自动续期）。
+
+> **多香港节点部署约束（重要）**：`APEX_REDIRECT_HOST` 依赖本机 **80 端口 HTTP-01** 本地文件挑战，**仅支持单香港边缘节点**（或仅将裸域 DNS 指向单一香港节点）。若同一裸域通过 DNS 轮询同时解析到多台开启 `APEX_REDIRECT_HOST` 的香港节点，Let's Encrypt HTTP-01 回访可能落到另一台无挑战文件的节点导致签发/续期反复失败并触发限频。多节点并行部署裸域时，请改由源站统一签发并随 manifest 下发证书，或仅在一台节点执行共享 DNS-01 签发。
 
 ## 换机流程（零停机）
 

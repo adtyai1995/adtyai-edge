@@ -5,6 +5,11 @@ CONF_DIR="${EDGE_CONF_DIR:-/etc/nginx/adty-edge}"
 SYNC_INTERVAL="${SYNC_INTERVAL:-60}"
 ENABLE_IPV6="${ENABLE_IPV6:-auto}"
 
+if ! [[ "${SYNC_INTERVAL}" =~ ^[0-9]+$ ]] || [ "${SYNC_INTERVAL}" -lt 1 ]; then
+    echo "adty-edge: ERROR: SYNC_INTERVAL must be a positive integer (got '${SYNC_INTERVAL}')" >&2
+    exit 1
+fi
+
 if [ -z "${ORIGIN_MANIFEST_URL:-}" ]; then
     echo "adty-edge: ERROR: ORIGIN_MANIFEST_URL is required" >&2
     exit 1
@@ -102,8 +107,14 @@ cleanup() {
 }
 trap cleanup SIGTERM SIGINT
 
+ELAPSED=0
 while true; do
-    sleep "${SYNC_INTERVAL}" &
+    STEP=5
+    REMAINING=$((SYNC_INTERVAL - ELAPSED))
+    if [ "${REMAINING}" -lt "${STEP}" ] && [ "${REMAINING}" -gt 0 ]; then
+        STEP="${REMAINING}"
+    fi
+    sleep "${STEP}" &
     wait $! 2>/dev/null || true
 
     if ! kill -0 "${NGINX_PID}" 2>/dev/null; then
@@ -112,7 +123,11 @@ while true; do
         exit 1
     fi
 
-    if ! python3 /opt/adtyai-edge/sync-edge.py; then
-        echo "adty-edge: periodic sync failed; keeping previous valid Nginx config" >&2
+    ELAPSED=$((ELAPSED + STEP))
+    if [ "${ELAPSED}" -ge "${SYNC_INTERVAL}" ]; then
+        ELAPSED=0
+        if ! python3 /opt/adtyai-edge/sync-edge.py; then
+            echo "adty-edge: periodic sync failed; keeping previous valid Nginx config" >&2
+        fi
     fi
 done
