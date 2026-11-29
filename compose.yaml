@@ -1,18 +1,18 @@
 services:
   adtyai-edge:
-    image: ghcr.io/adtyai1995/adtyai-edge:latest
+    # 生产环境建议在 .env 中设置 EDGE_IMAGE 固定不可变 sha-<7位提交哈希> 或版本标签，勿盲跟滚动标签
+    image: ${EDGE_IMAGE:-ghcr.io/adtyai1995/adtyai-edge:main}
     container_name: adtyai-edge
     restart: always
     network_mode: host
+    stop_grace_period: 30s
+    pids_limit: 256
+    security_opt:
+      - no-new-privileges:true
     env_file:
       - .env
-    volumes:
-      - adtyai-edge-acme:/etc/letsencrypt
     logging:
       driver: json-file
       options:
         max-size: "20m"
         max-file: "3"
-
-volumes:
-  adtyai-edge-acme:

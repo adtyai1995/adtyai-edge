@@ -6,7 +6,7 @@ proxy_set_header Host $host;
 proxy_set_header CF-Connecting-IP $remote_addr;
 proxy_set_header X-Real-IP $remote_addr;
 proxy_set_header X-Forwarded-For $remote_addr;
-proxy_set_header CF-IPCountry "CN";
+proxy_set_header CF-IPCountry "";
 proxy_set_header X-Forwarded-Proto https;
 proxy_ssl_server_name on;
 proxy_ssl_name $adty_origin_sni;

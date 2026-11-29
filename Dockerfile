@@ -3,6 +3,7 @@ FROM nginx:1.28-bookworm
 ENV EDGE_CONF_DIR=/etc/nginx/adty-edge \
     ORIGIN_CA_FILE=/etc/nginx/adty-edge/origin-ca-bundle.pem \
     NGINX_BIN=nginx \
+    NGINX_CONF=/etc/nginx/nginx.conf \
     NGINX_RELOAD_CMD="nginx -s reload" \
     SYNC_INTERVAL=60 \
     CERT_RETENTION_DAYS=7 \
@@ -11,13 +12,11 @@ ENV EDGE_CONF_DIR=/etc/nginx/adty-edge \
 
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends python3 ca-certificates certbot openssl; \
+    apt-get install -y --no-install-recommends python3 ca-certificates openssl; \
     rm -rf /var/lib/apt/lists/*; \
     mkdir -p /opt/adtyai-edge \
              /etc/nginx/adty-edge/sites \
              /etc/nginx/adty-edge/certs \
-             /etc/nginx/adty-edge/http80-extra \
-             /var/www/adty-acme \
              /var/cache/nginx/adty-static \
              /var/cache/nginx/adty-assets; \
     chown -R nginx:nginx /var/cache/nginx/adty-static /var/cache/nginx/adty-assets
@@ -57,6 +56,6 @@ RUN set -eux; \
 EXPOSE 80 443
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD ["python3", "-c", "import os, pathlib, socket; pid = int(pathlib.Path('/run/nginx.pid').read_text().strip()); os.kill(pid, 0); ok = False\nfor p in pathlib.Path('/proc').iterdir():\n    if not p.name.isdigit(): continue\n    try: st = (p / 'status').read_text(errors='ignore')\n    except OSError: continue\n    if f'PPid:\\t{pid}\\n' in st and 'State:\\tZ' not in st: ok = True; break\nassert ok, 'no nginx worker'\nwith socket.create_connection(('127.0.0.1', 8443), 2): pass"]
+    CMD ["python3", "-c", "import http.client, os, pathlib; pid = int(pathlib.Path('/run/nginx.pid').read_text().strip()); os.kill(pid, 0); conn = http.client.HTTPConnection('127.0.0.1', 8080, timeout=2); conn.request('GET', '/healthz'); resp = conn.getresponse(); body = resp.read().strip(); conn.close(); assert resp.status == 200 and body == b'ok', (resp.status, body)"]
 
 ENTRYPOINT ["/opt/adtyai-edge/entrypoint.sh"]

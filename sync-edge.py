@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Synchronize ADTY AI stateless mainland edge Nginx configuration and certificates from origin.
 
-Stdlib-only Python 3 script run by entrypoint.sh (or systemd timer).
+Stdlib-only Python 3 script run by entrypoint.sh.
 Fetches GET /api/adty/internal/edge/manifest using X-Adty-Edge-Token + ETag/304,
-validates hostnames and anti-mass-deletion invariants, writes certificates (0644/0600),
-generates Nginx stream/HTTP snippets (including per-domain origin_sni), validates with
-`nginx -t` (rolling back on error), and reloads Nginx only when valid changes were applied.
+validates hostnames and anti-mass-deletion invariants, stages certificates (0644/0600)
+and Nginx snippets in a temporary directory, pre-validates with `nginx -t -c` before
+touching live files, atomically swaps configs into place, validates/reloads Nginx
+(rolling back cleanly with preserved 0755 directory permissions on error).
 """
 
 from __future__ import annotations
@@ -13,7 +14,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
-import hashlib
 import http.client
 import json
 import math
@@ -23,6 +23,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -43,13 +44,12 @@ HOSTNAME_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
 IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
-LABEL_PREFIX_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 DEFAULT_API_SUBDOMAIN_LABEL_RE = re.compile(r"^api-s[0-9]+(?:-[0-9]+)?$")
+EDGE_PROBE_SUBDOMAIN_LABEL = "adty-edge-probe"
+MANAGED_TOP_FILES = ("stream-map.conf", "http80-hosts.conf", "origin-upstream.conf")
 
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
-OPENSSL_TIMEOUT_SECONDS = 10
 NGINX_CMD_TIMEOUT_SECONDS = 15
-CERTBOT_TIMEOUT_SECONDS = 90
 
 
 class SyncError(RuntimeError):
@@ -57,9 +57,7 @@ class SyncError(RuntimeError):
 
 
 def _parse_env_int(src: dict[str, str], key: str, default: str, *, minimum: int) -> int:
-    raw = src.get(key, default).strip()
-    if not raw:
-        raw = default
+    raw = src.get(key, default).strip() or default
     try:
         value = int(raw)
     except ValueError as exc:
@@ -68,9 +66,7 @@ def _parse_env_int(src: dict[str, str], key: str, default: str, *, minimum: int)
 
 
 def _parse_env_float(src: dict[str, str], key: str, default: str) -> float:
-    raw = src.get(key, default).strip()
-    if not raw:
-        raw = default
+    raw = src.get(key, default).strip() or default
     try:
         return float(raw)
     except ValueError as exc:
@@ -85,21 +81,12 @@ class EdgeConfig:
     origin_connect_ip: str = ""
     origin_ca_file: str = ""
     nginx_bin: str = "nginx"
+    nginx_conf: pathlib.Path = pathlib.Path("/etc/nginx/nginx.conf")
     nginx_reload_cmd: str = "nginx -s reload"
     cert_retention_days: int = 7
     min_drop_ratio: float = 0.5
     allow_mass_drop: bool = False
     http_timeout: int = 20
-    apex_redirect_host: str = ""
-    apex_redirect_target: str = ""
-    apex_acme_email: str = ""
-    apex_acme_staging: bool = False
-    apex_webroot: pathlib.Path = pathlib.Path("/var/www/adty-acme")
-    apex_cert_root: pathlib.Path = pathlib.Path("/etc/letsencrypt/live")
-    apex_renew_within_seconds: int = 30 * 86400
-    apex_retry_backoff_seconds: int = 1800
-    certbot_bin: str = "certbot"
-    openssl_bin: str = "openssl"
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.min_drop_ratio) or not (0.0 < self.min_drop_ratio <= 1.0):
@@ -116,7 +103,6 @@ class EdgeConfig:
             raise SyncError("ORIGIN_MANIFEST_URL is required")
         if not edge_token:
             raise SyncError("EDGE_TOKEN is required")
-        min_drop_ratio = _parse_env_float(src, "MIN_DROP_RATIO", "0.5")
         return cls(
             manifest_url=manifest_url,
             edge_token=edge_token,
@@ -124,31 +110,15 @@ class EdgeConfig:
             origin_connect_ip=src.get("ORIGIN_CONNECT_IP", "").strip(),
             origin_ca_file=src.get("ORIGIN_CA_FILE", "").strip(),
             nginx_bin=src.get("NGINX_BIN", "nginx").strip() or "nginx",
+            nginx_conf=pathlib.Path(
+                src.get("NGINX_CONF", "/etc/nginx/nginx.conf").strip() or "/etc/nginx/nginx.conf"
+            ),
             nginx_reload_cmd=src.get("NGINX_RELOAD_CMD", "nginx -s reload").strip()
             or "nginx -s reload",
             cert_retention_days=_parse_env_int(src, "CERT_RETENTION_DAYS", "7", minimum=1),
-            min_drop_ratio=min_drop_ratio,
+            min_drop_ratio=_parse_env_float(src, "MIN_DROP_RATIO", "0.5"),
             allow_mass_drop=src.get("ALLOW_MASS_DROP", "").strip() in {"1", "true", "yes"},
             http_timeout=_parse_env_int(src, "HTTP_TIMEOUT", "20", minimum=5),
-            apex_redirect_host=src.get("APEX_REDIRECT_HOST", "").strip(),
-            apex_redirect_target=src.get("APEX_REDIRECT_TARGET", "").strip(),
-            apex_acme_email=src.get("APEX_ACME_EMAIL", "").strip(),
-            apex_acme_staging=src.get("APEX_ACME_STAGING", "").strip() in {"1", "true", "yes"},
-            apex_webroot=pathlib.Path(
-                src.get("APEX_WEBROOT", "/var/www/adty-acme").strip() or "/var/www/adty-acme"
-            ),
-            apex_cert_root=pathlib.Path(
-                src.get("APEX_CERT_ROOT", "/etc/letsencrypt/live").strip()
-                or "/etc/letsencrypt/live"
-            ),
-            apex_renew_within_seconds=_parse_env_int(
-                src, "APEX_RENEW_WITHIN_SECONDS", str(30 * 86400), minimum=86400
-            ),
-            apex_retry_backoff_seconds=_parse_env_int(
-                src, "APEX_RETRY_BACKOFF_SECONDS", "1800", minimum=60
-            ),
-            certbot_bin=src.get("CERTBOT_BIN", "certbot").strip() or "certbot",
-            openssl_bin=src.get("OPENSSL_BIN", "openssl").strip() or "openssl",
         )
 
 
@@ -170,8 +140,9 @@ def validate_connect_host(raw: str) -> str:
         except OSError as exc:
             raise SyncError(f"Invalid ORIGIN_CONNECT_IP: {value!r}") from exc
     try:
-        socket.inet_pton(socket.AF_INET6, value.strip("[]"))
-        return f"[{value.strip('[]')}]"
+        bare_v6 = value.strip("[]")
+        socket.inet_pton(socket.AF_INET6, bare_v6)
+        return f"[{bare_v6}]"
     except OSError:
         return validate_hostname(value)
 
@@ -185,329 +156,32 @@ def safe_file_slug(name: str) -> str:
     return slug.strip("._") or "cert"
 
 
-@dataclass(frozen=True)
-class RejectedHostRules:
-    exact_hosts: tuple[str, ...]
-    prefix_root_rules: tuple[tuple[str, str], ...]
-    global_prefixes: tuple[str, ...]
-
-    def matches(self, host: str, platform_roots: set[str]) -> bool:
-        if host in self.exact_hosts:
-            return True
-        first_label, _, remainder = host.partition(".")
-        if remainder in platform_roots and DEFAULT_API_SUBDOMAIN_LABEL_RE.match(first_label):
-            return True
-        for prefix in self.global_prefixes:
-            if first_label.startswith(prefix):
-                return True
-        for prefix, root in self.prefix_root_rules:
-            suffix = "." + root
-            if not host.endswith(suffix):
-                continue
-            sub = host[: -len(suffix)]
-            if not prefix:
-                if sub:
-                    return True
-            elif "." not in sub and sub.startswith(prefix):
-                return True
-        return False
-
-
-def parse_rejected_hosts(raw_entries: Any) -> RejectedHostRules:
+def parse_rejected_hosts(raw_entries: Any) -> tuple[str, ...]:
     if raw_entries is None:
-        return RejectedHostRules((), (), ())
+        return ()
     if not isinstance(raw_entries, list):
         raise SyncError("manifest.rejected_hosts must be a list")
 
     exact_hosts: list[str] = []
-    seen_exact: set[str] = set()
-    prefix_root_rules: list[tuple[str, str]] = []
-    seen_prefix_root: set[tuple[str, str]] = set()
-    global_prefixes: list[str] = []
-    seen_global: set[str] = set()
-
+    seen: set[str] = set()
     for raw in raw_entries:
         if not isinstance(raw, str):
             raise SyncError(f"Invalid rejected_hosts entry: {raw!r}")
-        val = raw.strip().lower().rstrip(".")
+        val = raw.strip()
         if not val:
             continue
-        if "*" in val:
-            if val.count("*") != 1:
-                raise SyncError(f"Invalid rejected_hosts wildcard pattern: {raw!r}")
-            if "*." in val:
-                prefix, root_raw = val.split("*.", 1)
-                root = validate_hostname(root_raw)
-                if prefix and not LABEL_PREFIX_RE.match(prefix):
-                    raise SyncError(f"Invalid rejected_hosts prefix pattern: {raw!r}")
-                rule = (prefix, root)
-                if rule not in seen_prefix_root:
-                    seen_prefix_root.add(rule)
-                    prefix_root_rules.append(rule)
-            elif val.endswith("*") and "." not in val:
-                prefix = val[:-1]
-                if not LABEL_PREFIX_RE.match(prefix):
-                    raise SyncError(f"Invalid rejected_hosts prefix pattern: {raw!r}")
-                if prefix not in seen_global:
-                    seen_global.add(prefix)
-                    global_prefixes.append(prefix)
-            else:
-                raise SyncError(f"Invalid rejected_hosts wildcard pattern: {raw!r}")
-        else:
-            host = validate_hostname(val)
-            if host not in seen_exact:
-                seen_exact.add(host)
-                exact_hosts.append(host)
-
-    return RejectedHostRules(
-        exact_hosts=tuple(exact_hosts),
-        prefix_root_rules=tuple(prefix_root_rules),
-        global_prefixes=tuple(global_prefixes),
-    )
+        host = validate_hostname(val)
+        if host not in seen:
+            seen.add(host)
+            exact_hosts.append(host)
+    return tuple(exact_hosts)
 
 
-def normalize_apex_redirect(cfg: EdgeConfig) -> tuple[str, str]:
-    raw_host = cfg.apex_redirect_host.strip()
-    if not raw_host:
-        return "", ""
-    host = validate_hostname(raw_host)
-    raw_target = cfg.apex_redirect_target.strip()
-    if not raw_target:
-        if host.startswith("www."):
-            raise SyncError(
-                "APEX_REDIRECT_TARGET is required when APEX_REDIRECT_HOST starts with www."
-            )
-        return host, f"https://www.{host}"
-    parsed = urllib.parse.urlparse(raw_target)
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise SyncError(f"APEX_REDIRECT_TARGET must be an https://<hostname> URL: {raw_target!r}")
-    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment or parsed.username or parsed.password:
-        raise SyncError(
-            f"APEX_REDIRECT_TARGET must only specify scheme and host (no path/query): {raw_target!r}"
-        )
-    try:
-        parsed_port = parsed.port
-    except ValueError as exc:
-        raise SyncError(f"APEX_REDIRECT_TARGET has invalid port: {raw_target!r}") from exc
-    target_host = validate_hostname(parsed.hostname)
-    if target_host == host:
-        raise SyncError(f"APEX_REDIRECT_TARGET host cannot equal APEX_REDIRECT_HOST ({host})")
-    port_suffix = f":{parsed_port}" if parsed_port else ""
-    return host, f"https://{target_host}{port_suffix}"
-
-
-def apex_cert_paths(cfg: EdgeConfig, host: str) -> tuple[pathlib.Path, pathlib.Path]:
-    live_dir = cfg.apex_cert_root / host
-    return live_dir / "fullchain.pem", live_dir / "privkey.pem"
-
-
-def apex_cert_present(cfg: EdgeConfig, host: str) -> bool:
-    fullchain, privkey = apex_cert_paths(cfg, host)
-    try:
-        if not fullchain.is_file() or not privkey.is_file():
-            return False
-        cert_text = fullchain.read_text(encoding="utf-8", errors="ignore")
-        key_text = privkey.read_text(encoding="utf-8", errors="ignore")
-        return "BEGIN CERTIFICATE" in cert_text and "PRIVATE KEY" in key_text
-    except OSError:
-        return False
-
-
-def compute_apex_fingerprint(cfg: EdgeConfig) -> str:
-    host, target = normalize_apex_redirect(cfg)
-    if not host:
-        return ""
-    h = hashlib.sha256()
-    h.update(f"{host}\0{target}\0".encode("utf-8"))
-    if apex_cert_present(cfg, host):
-        fullchain, privkey = apex_cert_paths(cfg, host)
-        h.update(b"present\0")
-        h.update(fullchain.read_bytes())
-        h.update(b"\0")
-        h.update(privkey.read_bytes())
-    else:
-        h.update(b"missing")
-    return h.hexdigest()
-
-
-def apex_cert_needs_renewal(cfg: EdgeConfig, host: str) -> bool:
-    if not apex_cert_present(cfg, host):
+def is_rejected_host(host: str, rejected_exact: set[str], platform_roots: set[str]) -> bool:
+    if host in rejected_exact:
         return True
-    fullchain, _ = apex_cert_paths(cfg, host)
-    try:
-        proc = subprocess.run(
-            [
-                cfg.openssl_bin,
-                "x509",
-                "-in",
-                str(fullchain),
-                "-noout",
-                "-checkend",
-                str(cfg.apex_renew_within_seconds),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=OPENSSL_TIMEOUT_SECONDS,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise SyncError(
-            f"openssl checkend timed out after {OPENSSL_TIMEOUT_SECONDS}s for {host}"
-        ) from exc
-    return proc.returncode != 0
-
-
-def _http_get_no_redirect(connect_ip: str, host: str, path: str, timeout: float) -> tuple[int, str, str]:
-    conn = http.client.HTTPConnection(connect_ip, 80, timeout=timeout)
-    try:
-        conn.request("GET", path, headers={"Host": host, "User-Agent": "adty-edge-selfcheck/1.0"})
-        resp = conn.getresponse()
-        body = resp.read(256).decode("utf-8", errors="ignore").strip()
-        server = (resp.getheader("Server") or "").strip()
-        return resp.status, body, server
-    finally:
-        conn.close()
-
-
-def probe_apex_http01_readiness(cfg: EdgeConfig, host: str) -> tuple[bool, str]:
-    challenge_dir = cfg.apex_webroot / ".well-known" / "acme-challenge"
-    challenge_dir.mkdir(parents=True, exist_ok=True)
-    token_name = f"adty-selfcheck-{secrets.token_hex(8)}"
-    token_value = secrets.token_hex(16)
-    token_path = challenge_dir / token_name
-    req_path = f"/.well-known/acme-challenge/{token_name}"
-
-    token_path.write_text(token_value, encoding="utf-8", newline="\n")
-    os.chmod(token_path, 0o644)
-    try:
-        try:
-            local_status, local_body, _ = _http_get_no_redirect("127.0.0.1", host, req_path, 3.0)
-        except OSError as exc:
-            return False, f"local Nginx port 80 unreachable for {host}: {exc}"
-        if local_status != 200 or local_body != token_value:
-            return (
-                False,
-                f"local Nginx port 80 is not serving {host} ACME webroot (HTTP {local_status})",
-            )
-
-        try:
-            infos = socket.getaddrinfo(host, 80, socket.AF_INET, socket.SOCK_STREAM)
-        except OSError as exc:
-            return False, f"DNS lookup failed for {host}: {exc}"
-        resolved_ips = list(dict.fromkeys(str(info[4][0]) for info in infos))
-        if not resolved_ips:
-            return False, f"DNS has no IPv4 record for {host}"
-
-        probe_ip = resolved_ips[0]
-        try:
-            pub_status, pub_body, pub_server = _http_get_no_redirect(probe_ip, host, req_path, 4.0)
-        except OSError as exc:
-            # Cloud VPC hairpin NAT can block an instance from connecting to its own public IPv4.
-            # Because local webroot succeeded and public DNS resolved, allow certbot with failure backoff.
-            return (
-                True,
-                f"local webroot ok; public self-probe to {probe_ip} timed out/errored ({exc}), attempting certbot",
-            )
-
-        if pub_status == 200 and pub_body == token_value:
-            return True, f"public HTTP-01 verified via {probe_ip}"
-        server_note = f", Server={pub_server}" if pub_server else ""
-        return (
-            False,
-            f"public HTTP-01 for {host} ({probe_ip}) returned HTTP {pub_status}{server_note}; DNS not yet routed to this node",
-        )
-    finally:
-        try:
-            token_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-
-def ensure_apex_cert(cfg: EdgeConfig, now: float | None = None) -> bool:
-    host, _ = normalize_apex_redirect(cfg)
-    if not host:
-        return False
-    if not apex_cert_needs_renewal(cfg, host):
-        return False
-
-    now_ts = time.time() if now is None else now
-    apex_state_path = cfg.conf_dir / ".apex-cert-state.json"
-    apex_state = load_state(apex_state_path)
-    last_failed_at = float(apex_state.get("last_failed_at") or 0)
-    if last_failed_at > 0 and (now_ts - last_failed_at) < cfg.apex_retry_backoff_seconds:
-        return False
-
-    ready, reason = probe_apex_http01_readiness(cfg, host)
-    if not ready:
-        print(f"adty-edge-sync: apex cert skipped for {host}: {reason}", file=sys.stderr)
-        return False
-
-    cmd = [
-        cfg.certbot_bin,
-        "certonly",
-        "--non-interactive",
-        "--agree-tos",
-        "--keep-until-expiring",
-        "--cert-name",
-        host,
-        "--webroot",
-        "-w",
-        str(cfg.apex_webroot),
-        "-d",
-        host,
-    ]
-    if cfg.apex_acme_email:
-        cmd.extend(["--email", cfg.apex_acme_email])
-    else:
-        cmd.append("--register-unsafely-without-email")
-    if cfg.apex_acme_staging:
-        cmd.append("--staging")
-
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=CERTBOT_TIMEOUT_SECONDS,
-        )
-    except subprocess.TimeoutExpired:
-        err_msg = f"certbot timed out after {CERTBOT_TIMEOUT_SECONDS}s"
-        save_state(
-            apex_state_path,
-            {
-                "host": host,
-                "last_failed_at": int(now_ts),
-                "last_error": err_msg,
-            },
-        )
-        print(f"adty-edge-sync: apex certbot timed out for {host}: {err_msg}", file=sys.stderr)
-        return False
-
-    if proc.returncode != 0:
-        err_msg = (proc.stderr or proc.stdout or "").strip()[-400:]
-        save_state(
-            apex_state_path,
-            {
-                "host": host,
-                "last_failed_at": int(now_ts),
-                "last_error": err_msg,
-            },
-        )
-        print(f"adty-edge-sync: apex certbot failed for {host}: {err_msg}", file=sys.stderr)
-        return False
-
-    save_state(
-        apex_state_path,
-        {
-            "host": host,
-            "last_failed_at": 0,
-            "last_issued_at": int(now_ts),
-            "last_error": "",
-        },
-    )
-    print(f"adty-edge-sync: apex certificate ready for {host} ({reason})")
-    return True
+    first_label, _, remainder = host.partition(".")
+    return remainder in platform_roots and bool(DEFAULT_API_SUBDOMAIN_LABEL_RE.match(first_label))
 
 
 class DirectHTTPSConnection(http.client.HTTPSConnection):
@@ -567,7 +241,7 @@ def fetch_manifest(cfg: EdgeConfig, etag: str = "") -> tuple[int, str, dict[str,
         "Host": parsed.netloc,
         "X-Adty-Edge-Token": cfg.edge_token,
         "Accept": "application/json",
-        "User-Agent": "adty-edge-sync/2.0",
+        "User-Agent": "adty-edge-sync/3.0",
     }
     if etag:
         headers["If-None-Match"] = etag
@@ -632,8 +306,7 @@ def check_mass_drop(
     prev_wildcard_count: int = 0,
     active_wildcard_count: int = 0,
 ) -> None:
-    edge_enabled = bool(manifest.get("edge_mainland_enabled", False))
-    if not edge_enabled or cfg.allow_mass_drop:
+    if not bool(manifest.get("edge_mainland_enabled", False)) or cfg.allow_mass_drop:
         return
     if prev_wildcard_count > 0 and active_wildcard_count == 0:
         raise SyncError(
@@ -647,19 +320,13 @@ def check_mass_drop(
         )
 
 
-def _extract_main_site_hosts(manifest: dict[str, Any]) -> set[str]:
-    hosts: set[str] = set()
-    raw_single = manifest.get("main_site_host")
-    if isinstance(raw_single, str) and raw_single.strip():
-        hosts.add(validate_hostname(raw_single))
-    raw_many = manifest.get("main_site_hosts")
-    if raw_many is not None:
-        if not isinstance(raw_many, list):
-            raise SyncError("manifest.main_site_hosts must be a list")
-        for item in raw_many:
-            if str(item).strip():
-                hosts.add(validate_hostname(str(item)))
-    return hosts
+def _extract_main_site_host(manifest: dict[str, Any]) -> str:
+    raw = manifest.get("main_site_host")
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise SyncError(f"manifest.main_site_host must be a string, got {type(raw).__name__}")
+    return validate_hostname(raw) if raw.strip() else ""
 
 
 def _parse_platform_subdomains(raw_subdomains: Any) -> list[str]:
@@ -670,12 +337,9 @@ def _parse_platform_subdomains(raw_subdomains: Any) -> list[str]:
     result: list[str] = []
     seen: set[str] = set()
     for entry in raw_subdomains:
-        if isinstance(entry, dict):
-            raw_host = str(entry.get("hostname") or "").strip()
-        elif isinstance(entry, str):
-            raw_host = entry.strip()
-        else:
+        if not isinstance(entry, str):
             raise SyncError(f"Invalid platform_subdomains entry: {entry!r}")
+        raw_host = entry.strip()
         if not raw_host:
             continue
         host = validate_hostname(raw_host)
@@ -686,16 +350,20 @@ def _parse_platform_subdomains(raw_subdomains: Any) -> list[str]:
     return result
 
 
-def _wildcard_server_name_regex(root: str, rejected_rules: RejectedHostRules) -> str:
+def _use_subdomain_allowlist(manifest: dict[str, Any], platform_subdomains: list[str]) -> bool:
+    raw_enforced = manifest.get("platform_subdomains_enforced")
+    if raw_enforced is not None and not isinstance(raw_enforced, bool):
+        raise SyncError("manifest.platform_subdomains_enforced must be a boolean")
+    if raw_enforced is True:
+        return True
+    return len(platform_subdomains) > 0
+
+
+def _wildcard_server_name_regex(root: str, rejected_exact: tuple[str, ...]) -> str:
     escaped_root = escape_nginx_regex(root)
     lookahead_parts = [r"api-s[0-9]+(-[0-9]+)?\."]
-    for prefix in rejected_rules.global_prefixes:
-        lookahead_parts.append(f"{escape_nginx_regex(prefix)}[a-z0-9-]*\\.")
-    for prefix, rule_root in rejected_rules.prefix_root_rules:
-        if rule_root == root and prefix:
-            lookahead_parts.append(f"{escape_nginx_regex(prefix)}[a-z0-9-]*\\.")
     suffix = "." + root
-    for exact in rejected_rules.exact_hosts:
+    for exact in rejected_exact:
         if exact.endswith(suffix):
             label = exact[: -len(suffix)]
             if "." not in label:
@@ -704,6 +372,35 @@ def _wildcard_server_name_regex(root: str, rejected_rules: RejectedHostRules) ->
         return f"~^(?!{lookahead_parts[0]})[a-z0-9-]+\\.{escaped_root}$"
     joined = "|".join(lookahead_parts)
     return f"~^(?!(?:{joined}))[a-z0-9-]+\\.{escaped_root}$"
+
+
+def _render_site_server_block(
+    *,
+    comment: str,
+    server_name: str,
+    certs_dir: pathlib.Path,
+    slug: str,
+    origin_sni: str,
+    allow_partner_docs: bool,
+    conf_dir: pathlib.Path,
+) -> str:
+    allow_partner_flag = 1 if allow_partner_docs else 0
+    return (
+        f"# {comment}\n"
+        "server {\n"
+        "    listen 127.0.0.1:8443 ssl proxy_protocol;\n"
+        f"    server_name {server_name};\n"
+        f"    ssl_certificate     {certs_dir / (slug + '.pem')};\n"
+        f"    ssl_certificate_key {certs_dir / (slug + '.key')};\n"
+        "    ssl_protocols       TLSv1.2 TLSv1.3;\n"
+        "    ssl_session_cache   shared:ADTY_SSL:16m;\n"
+        "    ssl_session_timeout 1d;\n"
+        "    ssl_session_tickets off;\n"
+        f'    set $adty_origin_sni "{origin_sni}";\n'
+        f"    set $adty_allow_partner_docs {allow_partner_flag};\n"
+        f"    include {conf_dir / 'origin-proxy.conf'};\n"
+        "}\n"
+    )
 
 
 def render_configs(
@@ -717,18 +414,21 @@ def render_configs(
     cf_target = validate_hostname(str(manifest.get("cloudflare_cname_target") or fallback_origin))
     origin_upstream_host = validate_connect_host(cfg.origin_connect_ip) or fallback_origin
 
-    platform_roots = [
-        validate_hostname(str(r))
-        for r in (manifest.get("platform_root_domains") or [])
-        if str(r).strip()
-    ]
+    platform_roots = list(
+        dict.fromkeys(
+            validate_hostname(str(r))
+            for r in (manifest.get("platform_root_domains") or [])
+            if str(r).strip()
+        )
+    )
     platform_roots_set = set(platform_roots)
-    rejected_rules = parse_rejected_hosts(manifest.get("rejected_hosts"))
+    rejected_exact = parse_rejected_hosts(manifest.get("rejected_hosts"))
+    rejected_set = set(rejected_exact)
     platform_subdomains = _parse_platform_subdomains(manifest.get("platform_subdomains"))
-    use_subdomain_allowlist = len(platform_subdomains) > 0
-    main_site_hosts = _extract_main_site_hosts(manifest)
+    use_subdomain_allowlist = _use_subdomain_allowlist(manifest, platform_subdomains)
+    main_site_host = _extract_main_site_host(manifest)
 
-    wildcard_by_root: dict[str, dict[str, Any]] = {}
+    wildcard_by_root: dict[str, dict[str, str]] = {}
     for wc in manifest.get("wildcard_certs") or []:
         root = validate_hostname(str(wc.get("root_domain") or ""))
         cert_pem = str(wc.get("cert_pem") or "").strip()
@@ -740,9 +440,7 @@ def render_configs(
     seen_custom: set[str] = set()
     for item in manifest.get("custom_domains") or []:
         host = validate_hostname(str(item.get("hostname") or ""))
-        if host in seen_custom:
-            continue
-        if rejected_rules.matches(host, platform_roots_set):
+        if host in seen_custom or is_rejected_host(host, rejected_set, platform_roots_set):
             continue
         seen_custom.add(host)
         action = str(item.get("action") or "passthrough_cf").strip()
@@ -754,12 +452,18 @@ def render_configs(
         origin_sni = validate_hostname(raw_origin_sni) if raw_origin_sni else fallback_origin
         if action == "terminate" and (not cert_pem or not key_pem):
             action = "passthrough_cf"
-        if "is_main_site" in item:
-            allow_partner_docs = bool(item.get("is_main_site"))
-        elif main_site_hosts:
-            allow_partner_docs = host in main_site_hosts
+
+        raw_is_main = item.get("is_main_site")
+        if raw_is_main is not None:
+            if not isinstance(raw_is_main, bool):
+                raise SyncError(f"Invalid is_main_site for {host}: {raw_is_main!r}")
+            allow_partner_docs = raw_is_main
+        elif main_site_host:
+            allow_partner_docs = host == main_site_host
         else:
-            allow_partner_docs = True
+            # Fail-Closed: never expose partner docs when main-site identity is unspecified.
+            allow_partner_docs = False
+
         custom_domains.append(
             {
                 "hostname": host,
@@ -775,9 +479,7 @@ def render_configs(
     active_platform_subdomain_count = 0
     if use_subdomain_allowlist:
         for sub in platform_subdomains:
-            if sub in seen_custom:
-                continue
-            if rejected_rules.matches(sub, platform_roots_set):
+            if sub in seen_custom or is_rejected_host(sub, rejected_set, platform_roots_set):
                 continue
             first_label, _, parent_root = sub.partition(".")
             if first_label and parent_root in subdomains_by_root:
@@ -803,63 +505,55 @@ def render_configs(
 
     if edge_enabled:
         # Emit explicit manifest rejected_hosts rules before any allow rules.
-        for exact in rejected_rules.exact_hosts:
+        for exact in rejected_exact:
             stream_lines.append(f"    {exact} 127.0.0.1:8444;")
             http80_lines.append(f"    {exact} 0;")
-        for prefix in rejected_rules.global_prefixes:
-            escaped_prefix = escape_nginx_regex(prefix)
-            stream_lines.append(f"    ~*^{escaped_prefix}[a-z0-9-]*\\. 127.0.0.1:8444;")
-            http80_lines.append(f"    ~*^{escaped_prefix}[a-z0-9-]*\\. 0;")
-        for prefix, rule_root in rejected_rules.prefix_root_rules:
-            escaped_rule_root = escape_nginx_regex(rule_root)
-            if prefix:
-                escaped_prefix = escape_nginx_regex(prefix)
-                stream_lines.append(
-                    f"    ~*^{escaped_prefix}[a-z0-9-]*\\.{escaped_rule_root}$ 127.0.0.1:8444;"
-                )
-                http80_lines.append(
-                    f"    ~*^{escaped_prefix}[a-z0-9-]*\\.{escaped_rule_root}$ 0;"
-                )
-            else:
-                stream_lines.append(f"    ~*^[a-z0-9.-]+\\.{escaped_rule_root}$ 127.0.0.1:8444;")
-                http80_lines.append(f"    ~*^[a-z0-9.-]+\\.{escaped_rule_root}$ 0;")
 
         for root in platform_roots:
             escaped_root = escape_nginx_regex(root)
-            # Explicitly reject api-sN.<root> and collision-suffixed api-sN-M.<root> even if accidentally pointed here.
+            # Explicitly reject api-sN.<root> and collision-suffixed api-sN-M.<root> even if pointed here.
             stream_lines.append(f"    ~*^api-s[0-9]+(-[0-9]+)?\\.{escaped_root}$ 127.0.0.1:8444;")
             http80_lines.append(f"    ~*^api-s[0-9]+(-[0-9]+)?\\.{escaped_root}$ 0;")
 
             if use_subdomain_allowlist:
                 allowed_subs = subdomains_by_root.get(root, [])
-                if root in wildcard_by_root and allowed_subs:
-                    slug = f"wildcard_{safe_file_slug(root)}"
-                    cert_files[slug] = (
-                        wildcard_by_root[root]["cert_pem"],
-                        wildcard_by_root[root]["key_pem"],
-                    )
-                    for sub in allowed_subs:
-                        stream_lines.append(f"    {sub} 127.0.0.1:8443;")
-                        http80_lines.append(f"    {sub} 1;")
-                    site_configs[f"sites/{slug}.conf"] = (
-                        f"# Allowlisted platform website block for *.{root}\n"
-                        "server {\n"
-                        "    listen 127.0.0.1:8443 ssl proxy_protocol;\n"
-                        f"    server_name {' '.join(allowed_subs)};\n"
-                        f"    ssl_certificate     {certs_dir / (slug + '.pem')};\n"
-                        f"    ssl_certificate_key {certs_dir / (slug + '.key')};\n"
-                        "    ssl_protocols       TLSv1.2 TLSv1.3;\n"
-                        "    ssl_session_cache   shared:ADTY_SSL:16m;\n"
-                        "    ssl_session_timeout 1d;\n"
-                        "    ssl_session_tickets off;\n"
-                        f"    set $adty_origin_sni \"{fallback_origin}\";\n"
-                        "    set $adty_allow_partner_docs 0;\n"
-                        f"    include {cfg.conf_dir / 'origin-proxy.conf'};\n"
-                        "}\n"
-                    )
+                if root in wildcard_by_root:
+                    emit_subs = list(allowed_subs)
+                    # Always allow the health-probe host to terminate TLS on 8443 when the
+                    # wildcard cert is ready (unless explicitly rejected or owned by custom_domains),
+                    # preventing false-negative probes from draining healthy HK edge nodes.
+                    probe_host = f"{EDGE_PROBE_SUBDOMAIN_LABEL}.{root}"
+                    if (
+                        len(probe_host) <= 253
+                        and probe_host not in emit_subs
+                        and probe_host not in seen_custom
+                        and not is_rejected_host(probe_host, rejected_set, platform_roots_set)
+                    ):
+                        emit_subs.append(probe_host)
+                        emit_subs.sort()
+
+                    if emit_subs:
+                        slug = f"wildcard_{safe_file_slug(root)}"
+                        cert_files[slug] = (
+                            wildcard_by_root[root]["cert_pem"],
+                            wildcard_by_root[root]["key_pem"],
+                        )
+                        for sub in emit_subs:
+                            stream_lines.append(f"    {sub} 127.0.0.1:8443;")
+                            http80_lines.append(f"    {sub} 1;")
+                        site_configs[f"sites/{slug}.conf"] = _render_site_server_block(
+                            comment=f"Allowlisted platform website block for *.{root}",
+                            server_name=" ".join(emit_subs),
+                            certs_dir=certs_dir,
+                            slug=slug,
+                            origin_sni=fallback_origin,
+                            allow_partner_docs=False,
+                            conf_dir=cfg.conf_dir,
+                        )
                 else:
                     for sub in allowed_subs:
                         stream_lines.append(f"    {sub} 127.0.0.1:8445;")
+                        http80_lines.append(f"    {sub} 1;")
             else:
                 if root in wildcard_by_root:
                     slug = f"wildcard_{safe_file_slug(root)}"
@@ -869,25 +563,18 @@ def render_configs(
                     )
                     stream_lines.append(f"    ~*^[a-z0-9-]+\\.{escaped_root}$ 127.0.0.1:8443;")
                     http80_lines.append(f"    ~*^[a-z0-9-]+\\.{escaped_root}$ 1;")
-                    server_name_expr = _wildcard_server_name_regex(root, rejected_rules)
-                    site_configs[f"sites/{slug}.conf"] = (
-                        f"# Wildcard platform website block for *.{root}\n"
-                        "server {\n"
-                        "    listen 127.0.0.1:8443 ssl proxy_protocol;\n"
-                        f"    server_name {server_name_expr};\n"
-                        f"    ssl_certificate     {certs_dir / (slug + '.pem')};\n"
-                        f"    ssl_certificate_key {certs_dir / (slug + '.key')};\n"
-                        "    ssl_protocols       TLSv1.2 TLSv1.3;\n"
-                        "    ssl_session_cache   shared:ADTY_SSL:16m;\n"
-                        "    ssl_session_timeout 1d;\n"
-                        "    ssl_session_tickets off;\n"
-                        f"    set $adty_origin_sni \"{fallback_origin}\";\n"
-                        "    set $adty_allow_partner_docs 0;\n"
-                        f"    include {cfg.conf_dir / 'origin-proxy.conf'};\n"
-                        "}\n"
+                    site_configs[f"sites/{slug}.conf"] = _render_site_server_block(
+                        comment=f"Wildcard platform website block for *.{root}",
+                        server_name=_wildcard_server_name_regex(root, rejected_exact),
+                        certs_dir=certs_dir,
+                        slug=slug,
+                        origin_sni=fallback_origin,
+                        allow_partner_docs=False,
+                        conf_dir=cfg.conf_dir,
                     )
                 else:
                     stream_lines.append(f"    ~*^[a-z0-9-]+\\.{escaped_root}$ 127.0.0.1:8445;")
+                    http80_lines.append(f"    ~*^[a-z0-9-]+\\.{escaped_root}$ 1;")
 
         for dom in custom_domains:
             host = dom["hostname"]
@@ -896,81 +583,17 @@ def render_configs(
                 slug = f"custom_{safe_file_slug(host)}"
                 cert_files[slug] = (dom["cert_pem"], dom["key_pem"])
                 stream_lines.append(f"    {host} 127.0.0.1:8443;")
-                allow_partner_flag = 1 if dom["allow_partner_docs"] else 0
-                site_configs[f"sites/{slug}.conf"] = (
-                    f"# Website block for {host}\n"
-                    "server {\n"
-                    "    listen 127.0.0.1:8443 ssl proxy_protocol;\n"
-                    f"    server_name {host};\n"
-                    f"    ssl_certificate     {certs_dir / (slug + '.pem')};\n"
-                    f"    ssl_certificate_key {certs_dir / (slug + '.key')};\n"
-                    "    ssl_protocols       TLSv1.2 TLSv1.3;\n"
-                    "    ssl_session_cache   shared:ADTY_SSL:16m;\n"
-                    "    ssl_session_timeout 1d;\n"
-                    "    ssl_session_tickets off;\n"
-                    f"    set $adty_origin_sni \"{dom['origin_sni']}\";\n"
-                    f"    set $adty_allow_partner_docs {allow_partner_flag};\n"
-                    f"    include {cfg.conf_dir / 'origin-proxy.conf'};\n"
-                    "}\n"
+                site_configs[f"sites/{slug}.conf"] = _render_site_server_block(
+                    comment=f"Website block for {host}",
+                    server_name=host,
+                    certs_dir=certs_dir,
+                    slug=slug,
+                    origin_sni=dom["origin_sni"],
+                    allow_partner_docs=dom["allow_partner_docs"],
+                    conf_dir=cfg.conf_dir,
                 )
             else:
                 stream_lines.append(f"    {host} 127.0.0.1:8445;")
-
-    apex_host, apex_target = normalize_apex_redirect(cfg)
-    http80_extra_configs: dict[str, str] = {}
-    if apex_host:
-        if apex_host in seen_custom:
-            print(
-                f"adty-edge-sync: skipping APEX_REDIRECT_HOST={apex_host} because it is already in manifest custom_domains",
-                file=sys.stderr,
-            )
-        elif edge_enabled and rejected_rules.matches(apex_host, platform_roots_set):
-            print(
-                f"adty-edge-sync: skipping APEX_REDIRECT_HOST={apex_host} because it is matched by manifest rejected_hosts",
-                file=sys.stderr,
-            )
-        else:
-            apex_slug = f"apex_{safe_file_slug(apex_host)}"
-            http80_extra_configs[f"http80-extra/{apex_slug}.conf"] = (
-                f"# Apex HTTP-01 challenge and direct 301 redirect for {apex_host}\n"
-                "server {\n"
-                f"    include {cfg.conf_dir / 'listen-80-named.conf'};\n"
-                f"    server_name {apex_host};\n"
-                "\n"
-                "    location ^~ /.well-known/acme-challenge/ {\n"
-                f"        root {cfg.apex_webroot};\n"
-                "        default_type text/plain;\n"
-                "        try_files $uri =404;\n"
-                "    }\n"
-                "\n"
-                "    location / {\n"
-                f"        return 301 {apex_target}$request_uri;\n"
-                "    }\n"
-                "}\n"
-            )
-            if apex_cert_present(cfg, apex_host):
-                apex_cert, apex_key = apex_cert_paths(cfg, apex_host)
-                stream_lines.append(f"    {apex_host} 127.0.0.1:8443;")
-                site_configs[f"sites/{apex_slug}.conf"] = (
-                    f"# Apex HTTPS 301 redirect block for {apex_host}\n"
-                    "server {\n"
-                    "    listen 127.0.0.1:8443 ssl proxy_protocol;\n"
-                    f"    server_name {apex_host};\n"
-                    f"    ssl_certificate     {apex_cert};\n"
-                    f"    ssl_certificate_key {apex_key};\n"
-                    "    ssl_protocols       TLSv1.2 TLSv1.3;\n"
-                    "    ssl_session_cache   shared:ADTY_SSL:16m;\n"
-                    "    ssl_session_timeout 1d;\n"
-                    "    ssl_session_tickets off;\n"
-                    "\n"
-                    "    if ($host != $ssl_server_name) {\n"
-                    "        return 421;\n"
-                    "    }\n"
-                    "\n"
-                    '    add_header Strict-Transport-Security "max-age=31536000" always;\n'
-                    f"    return 301 {apex_target}$request_uri;\n"
-                    "}\n"
-                )
 
     stream_lines.append("}")
     http80_lines.append("}")
@@ -989,7 +612,6 @@ def render_configs(
         "origin-upstream.conf": upstream_conf,
     }
     files.update(site_configs)
-    files.update(http80_extra_configs)
     if not edge_enabled:
         active_count = 0
     elif use_subdomain_allowlist:
@@ -1045,9 +667,7 @@ def prune_expired_certs(
         return
     cutoff = now - retention_days * 86400
     for entry in certs_dir.iterdir():
-        if entry.suffix not in {".pem", ".key"}:
-            continue
-        if entry.stem in active_slugs:
+        if entry.suffix not in {".pem", ".key"} or entry.stem in active_slugs:
             continue
         try:
             if entry.stat().st_mtime < cutoff:
@@ -1089,19 +709,39 @@ def _copy_file_atomic(src: pathlib.Path, dst: pathlib.Path) -> None:
         raise
 
 
+def _swap_dir(src_dir: pathlib.Path, target_dir: pathlib.Path, dir_mode: int = 0o755) -> None:
+    os.chmod(src_dir, dir_mode)
+    old_dir = target_dir.parent / f".{target_dir.name}.old-{secrets.token_hex(6)}"
+    moved_old = False
+    try:
+        if target_dir.exists():
+            target_dir.rename(old_dir)
+            moved_old = True
+        src_dir.rename(target_dir)
+    except Exception:
+        if moved_old and old_dir.exists() and not target_dir.exists():
+            try:
+                old_dir.rename(target_dir)
+            except OSError:
+                pass
+        raise
+    else:
+        if moved_old and old_dir.exists():
+            shutil.rmtree(old_dir, ignore_errors=True)
+
+
 def _restore_dir_from_backup(
     backup_src: pathlib.Path,
     target_dir: pathlib.Path,
     *,
     copy_function: Any = shutil.copy2,
     enforce_key_mode: bool = False,
+    dir_mode: int = 0o755,
 ) -> None:
     target_dir.parent.mkdir(parents=True, exist_ok=True)
     staged_dir = pathlib.Path(
         tempfile.mkdtemp(dir=target_dir.parent, prefix=f".{target_dir.name}.restore-")
     )
-    old_dir = target_dir.parent / f".{target_dir.name}.old-{secrets.token_hex(6)}"
-    moved_old = False
     try:
         shutil.copytree(
             backup_src,
@@ -1109,26 +749,88 @@ def _restore_dir_from_backup(
             dirs_exist_ok=True,
             copy_function=copy_function,
         )
+        os.chmod(staged_dir, dir_mode)
+        for sub in staged_dir.rglob("*"):
+            if sub.is_dir():
+                os.chmod(sub, dir_mode)
         if enforce_key_mode:
             for key_file in staged_dir.rglob("*.key"):
                 if key_file.is_file():
                     os.chmod(key_file, 0o600)
-        if target_dir.exists():
-            target_dir.rename(old_dir)
-            moved_old = True
-        staged_dir.rename(target_dir)
+        _swap_dir(staged_dir, target_dir, dir_mode=dir_mode)
     except Exception:
-        if moved_old and old_dir.exists() and not target_dir.exists():
-            try:
-                old_dir.rename(target_dir)
-            except OSError:
-                pass
         if staged_dir.exists():
             shutil.rmtree(staged_dir, ignore_errors=True)
         raise
-    else:
-        if moved_old and old_dir.exists():
-            shutil.rmtree(old_dir, ignore_errors=True)
+
+
+def _prepare_validation_nginx_conf(
+    cfg: EdgeConfig,
+    stage_root: pathlib.Path,
+    stage_certs: pathlib.Path,
+    rendered_files: dict[str, str],
+) -> pathlib.Path:
+    val_dir = stage_root / ".validate"
+    val_sites = val_dir / "sites"
+    val_sites.mkdir(parents=True, exist_ok=True)
+    os.chmod(val_dir, 0o755)
+    os.chmod(val_sites, 0o755)
+
+    live_certs_candidates = list(
+        dict.fromkeys([str(cfg.conf_dir / "certs"), (cfg.conf_dir / "certs").as_posix()])
+    )
+    stage_certs_posix = stage_certs.as_posix()
+    for rel, content in rendered_files.items():
+        if rel.startswith("sites/"):
+            val_content = content
+            for prefix in live_certs_candidates:
+                val_content = val_content.replace(prefix, stage_certs_posix)
+            _atomic_write_text(val_sites / pathlib.Path(rel).name, val_content, 0o644)
+
+    nginx_text = cfg.nginx_conf.read_text(encoding="utf-8")
+    conf_dir_posix = cfg.conf_dir.as_posix()
+    stage_root_posix = stage_root.as_posix()
+    val_sites_posix = val_sites.as_posix()
+
+    def _rewrite_path(match: re.Match[str]) -> str:
+        rel = match.group(1)
+        if rel in MANAGED_TOP_FILES:
+            return f"{stage_root_posix}/{rel}"
+        if rel == "sites/*.conf":
+            return f"{val_sites_posix}/*.conf"
+        return f"{conf_dir_posix}/{rel}"
+
+    prefixes = sorted(
+        {str(cfg.conf_dir), conf_dir_posix, "/etc/nginx/adty-edge"},
+        key=len,
+        reverse=True,
+    )
+    pattern = re.compile(
+        "(?:" + "|".join(re.escape(p) for p in prefixes) + r")/([^\s;\"']+)"
+    )
+    nginx_text = pattern.sub(_rewrite_path, nginx_text)
+
+    val_nginx_conf = val_dir / "nginx.conf"
+    _atomic_write_text(val_nginx_conf, nginx_text, 0o644)
+    return val_nginx_conf
+
+
+def _run_nginx_cmd(cmd: list[str], error_prefix: str) -> None:
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=NGINX_CMD_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SyncError(
+            f"{error_prefix} timed out after {NGINX_CMD_TIMEOUT_SECONDS}s"
+        ) from exc
+    if proc.returncode != 0:
+        stderr = (proc.stderr or proc.stdout or "").strip()
+        raise SyncError(f"{error_prefix} failed: {stderr}")
 
 
 @contextlib.contextmanager
@@ -1169,101 +871,85 @@ def apply_and_reload(
     cfg.conf_dir.mkdir(parents=True, exist_ok=True)
     certs_dir = cfg.conf_dir / "certs"
     sites_dir = cfg.conf_dir / "sites"
-    http80_extra_dir = cfg.conf_dir / "http80-extra"
     certs_dir.mkdir(parents=True, exist_ok=True)
     sites_dir.mkdir(parents=True, exist_ok=True)
-    http80_extra_dir.mkdir(parents=True, exist_ok=True)
 
+    stage_root = pathlib.Path(tempfile.mkdtemp(dir=cfg.conf_dir, prefix=".stage-"))
     backup_dir = pathlib.Path(tempfile.mkdtemp(prefix="adty-edge-backup-"))
-    managed_top_files = ("stream-map.conf", "http80-hosts.conf", "origin-upstream.conf")
 
     def _rollback_snapshot() -> None:
-        for name in managed_top_files:
+        for name in MANAGED_TOP_FILES:
             bak = backup_dir / name
             dest = cfg.conf_dir / name
             if bak.exists():
                 _copy_file_atomic(bak, dest)
             elif dest.exists():
                 dest.unlink()
-        _restore_dir_from_backup(backup_dir / "sites", sites_dir)
-        _restore_dir_from_backup(backup_dir / "http80-extra", http80_extra_dir)
+        _restore_dir_from_backup(backup_dir / "sites", sites_dir, dir_mode=0o755)
         _restore_dir_from_backup(
             backup_dir / "certs",
             certs_dir,
             copy_function=_copy_cert_file,
             enforce_key_mode=True,
+            dir_mode=0o755,
         )
 
     snapshot_ready = False
     try:
-        # Snapshot existing generated configs and certs for rollback before writing anything.
-        for name in managed_top_files:
+        # Phase 1: render complete new certs and configs into an isolated staging directory
+        # on the same filesystem without touching live files.
+        os.chmod(stage_root, 0o755)
+        stage_certs = stage_root / "certs"
+        stage_sites = stage_root / "sites"
+        stage_certs.mkdir(parents=True, exist_ok=True)
+        stage_sites.mkdir(parents=True, exist_ok=True)
+        os.chmod(stage_certs, 0o755)
+        os.chmod(stage_sites, 0o755)
+
+        shutil.copytree(certs_dir, stage_certs, dirs_exist_ok=True, copy_function=_copy_cert_file)
+        for slug, (cert_pem, key_pem) in cert_files.items():
+            write_cert_pair(stage_certs, slug, cert_pem, key_pem)
+
+        for rel, content in rendered_files.items():
+            _atomic_write_text(stage_root / rel, content, 0o644)
+
+        # Phase 2: pre-validate staged configs via `nginx -t -c <staged>` before modifying live files.
+        if cfg.nginx_conf.is_file():
+            val_nginx_conf = _prepare_validation_nginx_conf(
+                cfg, stage_root, stage_certs, rendered_files
+            )
+            _run_nginx_cmd(
+                [cfg.nginx_bin, "-t", "-c", str(val_nginx_conf)],
+                "staged nginx -t (live config untouched)",
+            )
+
+        # Phase 3: snapshot live files for rollback, atomically swap staged dirs/files, verify & reload.
+        for name in MANAGED_TOP_FILES:
             src = cfg.conf_dir / name
             if src.exists():
                 shutil.copy2(src, backup_dir / name)
         shutil.copytree(sites_dir, backup_dir / "sites")
-        shutil.copytree(http80_extra_dir, backup_dir / "http80-extra")
         shutil.copytree(certs_dir, backup_dir / "certs", copy_function=_copy_cert_file)
         snapshot_ready = True
 
-        # Write updated certs and configs into place, then validate and reload.
-        # Any exception or non-zero exit before nginx validates and reloads
-        # cleanly rolls back both nginx configs and certs_dir.
         try:
-            for slug, (cert_pem, key_pem) in cert_files.items():
-                write_cert_pair(certs_dir, slug, cert_pem, key_pem)
-
-            for rel, content in rendered_files.items():
-                dest = cfg.conf_dir / rel
-                _atomic_write_text(dest, content, 0o644)
-
-            # Remove stale generated site and HTTP-80 extra files not in the new render.
-            wanted_sites = {
-                pathlib.Path(rel).name for rel in rendered_files if rel.startswith("sites/")
-            }
-            for existing in list(sites_dir.glob("*.conf")):
-                if existing.name not in wanted_sites:
-                    existing.unlink()
-
-            wanted_http80_extra = {
-                pathlib.Path(rel).name for rel in rendered_files if rel.startswith("http80-extra/")
-            }
-            for existing in list(http80_extra_dir.glob("*.conf")):
-                if existing.name not in wanted_http80_extra:
-                    existing.unlink()
+            _swap_dir(stage_certs, certs_dir, dir_mode=0o755)
+            _swap_dir(stage_sites, sites_dir, dir_mode=0o755)
+            for name in MANAGED_TOP_FILES:
+                staged_top = stage_root / name
+                if staged_top.exists():
+                    os.replace(staged_top, cfg.conf_dir / name)
 
             try:
-                test_proc = subprocess.run(
-                    [cfg.nginx_bin, "-t"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=NGINX_CMD_TIMEOUT_SECONDS,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise SyncError(
-                    f"nginx -t timed out after {NGINX_CMD_TIMEOUT_SECONDS}s; rolled back previous config"
-                ) from exc
-            if test_proc.returncode != 0:
-                stderr = (test_proc.stderr or test_proc.stdout or "").strip()
-                raise SyncError(f"nginx -t failed; rolled back previous config: {stderr}")
+                _run_nginx_cmd([cfg.nginx_bin, "-t"], "nginx -t")
+            except SyncError as exc:
+                raise SyncError(f"{exc}; rolled back previous config") from exc
 
             if reload_nginx:
                 try:
-                    reload_proc = subprocess.run(
-                        shlex.split(cfg.nginx_reload_cmd),
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                        timeout=NGINX_CMD_TIMEOUT_SECONDS,
-                    )
-                except subprocess.TimeoutExpired as exc:
-                    raise SyncError(
-                        f"nginx reload timed out after {NGINX_CMD_TIMEOUT_SECONDS}s; rolled back previous config"
-                    ) from exc
-                if reload_proc.returncode != 0:
-                    stderr = (reload_proc.stderr or reload_proc.stdout or "").strip()
-                    raise SyncError(f"nginx reload failed; rolled back previous config: {stderr}")
+                    _run_nginx_cmd(shlex.split(cfg.nginx_reload_cmd), "nginx reload")
+                except SyncError as exc:
+                    raise SyncError(f"{exc}; rolled back previous config") from exc
         except BaseException:
             if snapshot_ready:
                 _rollback_snapshot()
@@ -1271,6 +957,7 @@ def apply_and_reload(
 
         prune_expired_certs(certs_dir, set(cert_files.keys()), cfg.cert_retention_days, now_ts)
     finally:
+        shutil.rmtree(stage_root, ignore_errors=True)
         shutil.rmtree(backup_dir, ignore_errors=True)
 
 
@@ -1281,85 +968,44 @@ def run_sync(cfg: EdgeConfig, reload_nginx: bool = True) -> str:
         prev_etag = str(state.get("etag") or "")
         prev_count = int(state.get("domain_count") or 0)
         prev_wildcard_count = int(state.get("wildcard_count") or 0)
-        prev_apex_fp = str(state.get("apex_fingerprint") or "")
-        apex_fp = compute_apex_fingerprint(cfg)
 
-        fetch_etag = prev_etag if apex_fp == prev_apex_fp else ""
-        status, etag, manifest = fetch_manifest(cfg, etag=fetch_etag)
-        updated = False
-        active_count = prev_count
-        active_wildcard_count = prev_wildcard_count
+        status, etag, manifest = fetch_manifest(cfg, etag=prev_etag)
+        if status == 304 or manifest is None:
+            return "unchanged"
 
-        if status != 304 and manifest is not None:
-            certs_dir = cfg.conf_dir / "certs"
-            rendered_files, cert_files, active_count = render_configs(manifest, cfg, certs_dir)
-            active_wildcard_count = count_manifest_wildcards(manifest)
-            check_mass_drop(
-                cfg,
-                manifest,
-                prev_count,
-                active_count,
-                prev_wildcard_count=prev_wildcard_count,
-                active_wildcard_count=active_wildcard_count,
-            )
+        certs_dir = cfg.conf_dir / "certs"
+        rendered_files, cert_files, active_count = render_configs(manifest, cfg, certs_dir)
+        active_wildcard_count = count_manifest_wildcards(manifest)
+        check_mass_drop(
+            cfg,
+            manifest,
+            prev_count,
+            active_count,
+            prev_wildcard_count=prev_wildcard_count,
+            active_wildcard_count=active_wildcard_count,
+        )
 
-            apply_and_reload(cfg, rendered_files, cert_files, reload_nginx=reload_nginx)
-            save_state(
-                state_path,
-                {
-                    "etag": etag or f'"{manifest.get("version", "")}"',
-                    "version": str(manifest.get("version") or ""),
-                    "domain_count": active_count,
-                    "wildcard_count": active_wildcard_count,
-                    "apex_fingerprint": apex_fp,
-                    "synced_at": int(time.time()),
-                },
-            )
-            prev_count = active_count
-            prev_wildcard_count = active_wildcard_count
-            updated = True
+        apply_and_reload(cfg, rendered_files, cert_files, reload_nginx=reload_nginx)
+        save_state(
+            state_path,
+            {
+                "etag": etag or f'"{manifest.get("version", "")}"',
+                "version": str(manifest.get("version") or ""),
+                "domain_count": active_count,
+                "wildcard_count": active_wildcard_count,
+                "synced_at": int(time.time()),
+            },
+        )
+        return "updated"
 
-        # After HTTP-80 apex webroot is live in Nginx, issue/renew edge-local apex cert via HTTP-01.
-        if reload_nginx and cfg.apex_redirect_host.strip():
-            try:
-                ensure_apex_cert(cfg)
-            except Exception as exc:
-                print(f"adty-edge-sync: apex cert check failed: {exc}", file=sys.stderr)
-            new_apex_fp = compute_apex_fingerprint(cfg)
-            if new_apex_fp != apex_fp:
-                if manifest is None:
-                    status, etag, manifest = fetch_manifest(cfg, etag="")
-                    if status == 304 or manifest is None:
-                        return "updated" if updated else "unchanged"
-                certs_dir = cfg.conf_dir / "certs"
-                rendered_files, cert_files, active_count = render_configs(manifest, cfg, certs_dir)
-                active_wildcard_count = count_manifest_wildcards(manifest)
-                check_mass_drop(
-                    cfg,
-                    manifest,
-                    prev_count,
-                    active_count,
-                    prev_wildcard_count=prev_wildcard_count,
-                    active_wildcard_count=active_wildcard_count,
-                )
-                apply_and_reload(cfg, rendered_files, cert_files, reload_nginx=True)
-                save_state(
-                    state_path,
-                    {
-                        "etag": etag or f'"{manifest.get("version", "")}"',
-                        "version": str(manifest.get("version") or ""),
-                        "domain_count": active_count,
-                        "wildcard_count": active_wildcard_count,
-                        "apex_fingerprint": new_apex_fp,
-                        "synced_at": int(time.time()),
-                    },
-                )
-                updated = True
 
-        return "updated" if updated else "unchanged"
+def _handle_sigterm(signum: int, _frame: Any) -> None:
+    raise SystemExit(128 + signum)
 
 
 def main(argv: list[str] | None = None) -> int:
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _handle_sigterm)
     parser = argparse.ArgumentParser(description="Sync ADTY AI edge Nginx manifest.")
     parser.add_argument(
         "--no-reload",
