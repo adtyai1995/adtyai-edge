@@ -706,11 +706,49 @@ def _copy_file_atomic(src: pathlib.Path, dst: pathlib.Path) -> None:
         with os.fdopen(fd, "wb") as out_fh, src.open("rb") as in_fh:
             shutil.copyfileobj(in_fh, out_fh)
         shutil.copystat(src, tmp_name)
+        if dst.suffix == ".key":
+            os.chmod(tmp_name, 0o600)
         os.replace(tmp_name, dst)
     except Exception:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
         raise
+
+
+def _sync_dir_in_place(src_dir: pathlib.Path, target_dir: pathlib.Path, dir_mode: int = 0o755) -> None:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(target_dir, dir_mode)
+
+    expected_dirs: set[pathlib.Path] = set()
+    expected_files: set[pathlib.Path] = set()
+    for root_str, dirnames, filenames in os.walk(src_dir):
+        rel_root = pathlib.Path(root_str).relative_to(src_dir)
+        dest_root = target_dir if rel_root == pathlib.Path(".") else target_dir / rel_root
+        dest_root.mkdir(parents=True, exist_ok=True)
+        os.chmod(dest_root, dir_mode)
+        for dirname in dirnames:
+            rel_dir = pathlib.Path(dirname) if rel_root == pathlib.Path(".") else rel_root / dirname
+            expected_dirs.add(rel_dir)
+            sub_dest = target_dir / rel_dir
+            sub_dest.mkdir(parents=True, exist_ok=True)
+            os.chmod(sub_dest, dir_mode)
+        for filename in filenames:
+            rel_file = pathlib.Path(filename) if rel_root == pathlib.Path(".") else rel_root / filename
+            expected_files.add(rel_file)
+            _copy_file_atomic(pathlib.Path(root_str) / filename, target_dir / rel_file)
+
+    for root_str, dirnames, filenames in os.walk(target_dir, topdown=False):
+        rel_root = pathlib.Path(root_str).relative_to(target_dir)
+        for filename in filenames:
+            rel_file = pathlib.Path(filename) if rel_root == pathlib.Path(".") else rel_root / filename
+            if rel_file not in expected_files:
+                (target_dir / rel_file).unlink(missing_ok=True)
+        for dirname in dirnames:
+            rel_dir = pathlib.Path(dirname) if rel_root == pathlib.Path(".") else rel_root / dirname
+            if rel_dir not in expected_dirs:
+                shutil.rmtree(target_dir / rel_dir, ignore_errors=True)
+
+    shutil.rmtree(src_dir, ignore_errors=True)
 
 
 def _swap_dir(src_dir: pathlib.Path, target_dir: pathlib.Path, dir_mode: int = 0o755) -> None:
@@ -719,7 +757,15 @@ def _swap_dir(src_dir: pathlib.Path, target_dir: pathlib.Path, dir_mode: int = 0
     moved_old = False
     try:
         if target_dir.exists():
-            target_dir.rename(old_dir)
+            try:
+                target_dir.rename(old_dir)
+            except OSError as exc:
+                # OverlayFS rejects rename(2) on directories originating from an image
+                # lowerdir with EXDEV; bind-mounted directories may also raise EBUSY.
+                if exc.errno in (errno.EXDEV, errno.EBUSY):
+                    _sync_dir_in_place(src_dir, target_dir, dir_mode=dir_mode)
+                    return
+                raise
             moved_old = True
         src_dir.rename(target_dir)
     except Exception:

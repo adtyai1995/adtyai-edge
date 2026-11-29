@@ -15,8 +15,7 @@ RUN set -eux; \
     apt-get install -y --no-install-recommends python3 ca-certificates openssl; \
     rm -rf /var/lib/apt/lists/*; \
     mkdir -p /opt/adtyai-edge \
-             /etc/nginx/adty-edge/sites \
-             /etc/nginx/adty-edge/certs \
+             /etc/nginx/adty-edge \
              /var/cache/nginx/adty-static \
              /var/cache/nginx/adty-assets; \
     chown -R nginx:nginx /var/cache/nginx/adty-static /var/cache/nginx/adty-assets

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import importlib.util
 import json
 import os
@@ -1331,6 +1332,62 @@ class SyncEdgeTests(unittest.TestCase):
             with mock.patch.object(sync_edge.subprocess, "run", return_value=ok):
                 sync_edge.apply_and_reload(cfg, files, certs, reload_nginx=False)
             self.assertTrue((root / site_rel_keys[0]).is_file())
+
+    def test_apply_and_rollback_handle_overlayfs_exdev_directory_rename(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            sites_dir = root / "sites"
+            certs_dir = root / "certs"
+            sites_dir.mkdir(parents=True, exist_ok=True)
+            certs_dir.mkdir(parents=True, exist_ok=True)
+            (sites_dir / "stale.conf").write_text("# stale\n", encoding="utf-8")
+            (certs_dir / "existing.pem").write_text("OLD_CERT", encoding="utf-8")
+            (certs_dir / "existing.key").write_text("OLD_KEY", encoding="utf-8")
+
+            cfg = self._make_cfg(root)
+            rendered = {
+                "stream-map.conf": "map $ssl_preread_server_name $adty_edge_backend {\n    default 127.0.0.1:8444;\n    www.example.com 127.0.0.1:8443;\n}\n",
+                "http80-hosts.conf": "map $host $adty_http80_allowed {\n    default 0;\n    www.example.com 1;\n}\n",
+                "origin-upstream.conf": "upstream adty_origin {\n    server 1.2.3.4:443 max_conns=200;\n}\n",
+                "sites/custom_www_example_com.conf": "# live site\n",
+            }
+            certs = {
+                "custom_www_example_com": ("NEW_CERT", "NEW_KEY"),
+            }
+
+            orig_rename = pathlib.Path.rename
+
+            def fake_rename(self_path: pathlib.Path, target: pathlib.Path):
+                if self_path in (sites_dir, certs_dir):
+                    raise OSError(errno.EXDEV, "Invalid cross-device link", str(self_path), str(target))
+                return orig_rename(self_path, target)
+
+            ok = mock.Mock(returncode=0, stderr="", stdout="")
+            with mock.patch.object(pathlib.Path, "rename", new=fake_rename), mock.patch.object(
+                sync_edge.subprocess, "run", return_value=ok
+            ):
+                sync_edge.apply_and_reload(cfg, rendered, certs, reload_nginx=False)
+
+            self.assertFalse((sites_dir / "stale.conf").exists())
+            self.assertTrue((sites_dir / "custom_www_example_com.conf").is_file())
+            self.assertEqual((certs_dir / "custom_www_example_com.pem").read_text(encoding="utf-8"), "NEW_CERT")
+            self.assertEqual((certs_dir / "custom_www_example_com.key").read_text(encoding="utf-8"), "NEW_KEY")
+            if os.name != "nt":
+                self.assertEqual(os.stat(certs_dir / "custom_www_example_com.key").st_mode & 0o777, 0o600)
+
+            # Verify rollback also succeeds without EXDEV when reload fails.
+            bad_rendered = dict(rendered)
+            bad_rendered["sites/custom_www_example_com.conf"] = "# broken\n"
+            bad_rendered["sites/new_broken.conf"] = "# broken2\n"
+            reload_fail = mock.Mock(returncode=1, stderr="reload failed", stdout="")
+            with mock.patch.object(pathlib.Path, "rename", new=fake_rename), mock.patch.object(
+                sync_edge.subprocess, "run", side_effect=[ok, reload_fail]
+            ):
+                with self.assertRaises(sync_edge.SyncError):
+                    sync_edge.apply_and_reload(cfg, bad_rendered, certs, reload_nginx=True)
+
+            self.assertFalse((sites_dir / "new_broken.conf").exists())
+            self.assertEqual((sites_dir / "custom_www_example_com.conf").read_text(encoding="utf-8"), "# live site\n")
 
 
 if __name__ == "__main__":
