@@ -926,10 +926,23 @@ class SyncEdgeTests(unittest.TestCase):
         )
         self.assertNotIn("''      close;", nginx_conf)
 
-        # Reset-password query redaction, static rate-limit zone, localhost healthz, no http80-extra.
-        self.assertIn("map $uri $adty_log_request {", nginx_conf)
-        self.assertIn('/user/reset   "$request_method $uri $server_protocol";', nginx_conf)
-        self.assertIn('/user/reset/  "$request_method $uri $server_protocol";', nginx_conf)
+        # Reset-password query redaction (/reset and /user/reset), static rate-limit zone, localhost healthz, no http80-extra.
+        log_req_match = re.search(
+            r"map \$uri \$adty_log_request \{(.*?)\n    \}", nginx_conf, re.DOTALL
+        )
+        self.assertIsNotNone(log_req_match)
+        assert log_req_match
+        log_req_block = log_req_match.group(1)
+        reset_pat_match = re.search(
+            r'~(\^[^\s]+)\s+"\$request_method \$uri \$server_protocol";', log_req_block
+        )
+        self.assertIsNotNone(reset_pat_match)
+        assert reset_pat_match
+        reset_re = re.compile(reset_pat_match.group(1))
+        for reset_path in ("/reset", "/reset/", "/user/reset", "/user/reset/"):
+            self.assertIsNotNone(reset_re.search(reset_path), reset_path)
+        for non_reset_path in ("/", "/api/status", "/reset-password", "/user/reset/confirm"):
+            self.assertIsNone(reset_re.search(non_reset_path), non_reset_path)
         self.assertIn('"$adty_log_request"', nginx_conf)
         self.assertNotIn('"$request"', nginx_conf)
         self.assertNotIn("http80-extra", nginx_conf)
@@ -947,7 +960,7 @@ class SyncEdgeTests(unittest.TestCase):
         ):
             self.assertIn(container_directive, nginx_conf)
 
-        # P1-21: stream{} and http{} map/server_names hash buckets must accommodate 253-char FQDNs.
+        # R1-P1-26: stream{} and http{} map/server_names hash buckets must be 512 to accommodate 253-byte FQDNs.
         stream_block_match = re.search(r"stream \{(.*?)^\}", nginx_conf, re.DOTALL | re.MULTILINE)
         http_block_match = re.search(r"http \{(.*?)^\}", nginx_conf, re.DOTALL | re.MULTILINE)
         self.assertIsNotNone(stream_block_match)
@@ -955,13 +968,20 @@ class SyncEdgeTests(unittest.TestCase):
         assert stream_block_match and http_block_match
         stream_block = stream_block_match.group(1)
         http_block = http_block_match.group(1)
-        self.assertIn("map_hash_bucket_size 256;", stream_block)
+        self.assertIn("map_hash_bucket_size 512;", stream_block)
         self.assertIn("map_hash_max_size 16384;", stream_block)
         self.assertIn("proxy_timeout 300s;", stream_block)
-        self.assertIn("map_hash_bucket_size 256;", http_block)
+        self.assertIn("map_hash_bucket_size 512;", http_block)
         self.assertIn("map_hash_max_size 16384;", http_block)
-        self.assertIn("server_names_hash_bucket_size 256;", http_block)
+        self.assertIn("server_names_hash_bucket_size 512;", http_block)
         self.assertIn("server_names_hash_max_size 16384;", http_block)
+
+        # R1-P2-16: edge cache diagnostic header stays brand-neutral for white-label subsites.
+        self.assertNotIn("X-Adty-Edge-Cache", origin_proxy_conf)
+        self.assertEqual(
+            origin_proxy_conf.count("add_header X-Edge-Cache $upstream_cache_status always;"),
+            6,
+        )
 
         # P3-9: relax upstream proxy timeouts for long console/SSE responses.
         self.assertIn("proxy_read_timeout 300s;", origin_proxy_conf)
@@ -1137,13 +1157,22 @@ class SyncEdgeTests(unittest.TestCase):
         self.assertIn("bash -n entrypoint.sh", workflow)
         self.assertIn("/healthz", workflow)
         self.assertIn("LONG_HOST", workflow)
+        self.assertIn('test "${#LONG_HOST}" -eq 253', workflow)
         self.assertIn("! command -v certbot", workflow)
         top_section = workflow.split("jobs:", 1)[0]
         self.assertNotIn("packages: write", top_section)
+        self.assertIn("concurrency:", top_section)
+        self.assertIn("group: ghcr-${{ github.workflow }}-${{ github.ref }}", top_section)
+        self.assertIn(
+            "cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}",
+            top_section,
+        )
         test_section = workflow.split("  test:", 1)[1].split("  publish:", 1)[0]
         self.assertNotIn("packages: write", test_section)
+        self.assertIn("timeout-minutes: 15", test_section)
         publish_section = workflow.split("  publish:", 1)[1]
         self.assertIn("packages: write", publish_section)
+        self.assertIn("timeout-minutes: 30", publish_section)
 
     def test_ghcr_workflow_smoke_script_valid_bash_and_python(self) -> None:
         workflow_path = MODULE_PATH.parent / ".github" / "workflows" / "ghcr.yml"
@@ -1176,6 +1205,15 @@ class SyncEdgeTests(unittest.TestCase):
         inner_bash = smoke_match.group(1) + "\n"
 
         # Every embedded Python snippet must compile cleanly (catches YAML-induced IndentationError before push).
+        long_host_match = re.search(r"LONG_HOST=\"\$\(python3 -c 'print\(([^'\n]+)\)'\)\"", inner_bash)
+        self.assertIsNotNone(long_host_match, "LONG_HOST python3 generator missing from ghcr.yml smoke test")
+        assert long_host_match
+        evaluated_long_host = eval(long_host_match.group(1), {"__builtins__": {}}, {})
+        self.assertIsInstance(evaluated_long_host, str)
+        self.assertEqual(len(evaluated_long_host), 253)
+        self.assertTrue(all(1 <= len(label) <= 63 for label in evaluated_long_host.split(".")))
+        self.assertEqual(sync_edge.validate_hostname(evaluated_long_host), evaluated_long_host)
+
         py_match = re.search(r"python3 - <<'PY'\n(.*?)\nPY\n", inner_bash, re.DOTALL)
         self.assertIsNotNone(py_match, "embedded python3 - <<'PY' block missing or improperly indented")
         assert py_match
@@ -1276,11 +1314,14 @@ class SyncEdgeTests(unittest.TestCase):
                     proc.wait(timeout=3)
 
     def test_long_hostnames_render_and_stage_without_enametoolong(self) -> None:
-        long_term_host = ".".join(["a" * 55, "b" * 55, "c" * 55, "d" * 55, "example.org"])
+        long_term_host = ".".join(["a" * 60, "b" * 60, "c" * 60, "d" * 58, "example.org"])
         long_pass_host = ".".join(["p" * 50, "q" * 50, "r" * 50, "s" * 50, "example.org"])
         long_rejected_host = ".".join(["x" * 52, "y" * 52, "z" * 52, "w" * 52, "example.org"])
-        self.assertGreater(len(long_term_host), 220)
-        self.assertLessEqual(len(long_term_host), 253)
+        self.assertEqual(len(long_term_host), 253)
+        self.assertTrue(all(1 <= len(label) <= 63 for label in long_term_host.split(".")))
+        self.assertEqual(sync_edge.validate_hostname(long_term_host), long_term_host)
+        with self.assertRaises(sync_edge.SyncError):
+            sync_edge.validate_hostname(".".join(["a" * 60, "b" * 60, "c" * 60, "d" * 59, "example.org"]))
         self.assertGreater(len(long_pass_host), 200)
         self.assertLessEqual(len(long_pass_host), 253)
 
@@ -1388,6 +1429,100 @@ class SyncEdgeTests(unittest.TestCase):
 
             self.assertFalse((sites_dir / "new_broken.conf").exists())
             self.assertEqual((sites_dir / "custom_www_example_com.conf").read_text(encoding="utf-8"), "# live site\n")
+
+    def test_rfc2606_reserved_placeholder_hosts_rejected(self) -> None:
+        for bad_host in (
+            "example.invalid",
+            "sites.example.invalid",
+            "origin.example.invalid",
+            "ORIGIN.EXAMPLE.INVALID.",
+            "foo.invalid",
+            "foo.example",
+            "sub.foo.example",
+            "foo.test",
+            "api.localhost",
+            "sub.localhost",
+        ):
+            with self.assertRaisesRegex(sync_edge.SyncError, "RFC 2606", msg=bad_host):
+                sync_edge.validate_hostname(bad_host)
+
+        # Non-reserved lookalikes and standard test fixture domains remain accepted.
+        for ok_host in (
+            "www.example.com",
+            "origin.example.net",
+            "shop.example.org",
+            "test.brand.example.com",
+            "myinvalid.example.org",
+            "example.brand.example.net",
+            "localhost.brand.example.com",
+        ):
+            self.assertEqual(sync_edge.validate_hostname(ok_host), ok_host)
+
+        for bad_connect in ("origin.example.invalid", "db.localhost", "probe.test", "edge.example"):
+            with self.assertRaisesRegex(sync_edge.SyncError, "RFC 2606", msg=bad_connect):
+                sync_edge.validate_connect_host(bad_connect)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            # ORIGIN_MANIFEST_URL must also reject reserved placeholder hosts before any network dial.
+            for bad_url in (
+                "https://origin.example.invalid/api/adty/internal/edge/manifest",
+                "https://origin.test/manifest",
+                "https://origin.example/manifest",
+                "https://localhost/manifest",
+            ):
+                cfg_bad = self._make_cfg(root, manifest_url=bad_url)
+                with mock.patch.object(sync_edge, "DirectHTTPSConnection") as conn_mock:
+                    with self.assertRaisesRegex(sync_edge.SyncError, "RFC 2606", msg=bad_url):
+                        sync_edge.fetch_manifest(cfg_bad)
+                    conn_mock.assert_not_called()
+
+            cfg = self._make_cfg(root)
+            base_manifest = {
+                "version": "v-rfc2606",
+                "edge_mainland_enabled": True,
+                "main_site_host": "www.example.com",
+                "platform_root_domains": ["sites.example.net"],
+                "fallback_origin": "origin.example.net",
+                "cloudflare_cname_target": "edge.example.net",
+                "wildcard_certs": [],
+                "custom_domains": [],
+            }
+            bad_manifests = [
+                dict(base_manifest, fallback_origin="origin.example.invalid"),
+                dict(base_manifest, cloudflare_cname_target="edge.example.invalid"),
+                dict(base_manifest, platform_root_domains=["sites.example.invalid"]),
+                dict(base_manifest, main_site_host="www.example.invalid"),
+                dict(base_manifest, platform_subdomains=["shop.sites.example.invalid"]),
+                dict(base_manifest, rejected_hosts=["api.example.invalid"]),
+                dict(
+                    base_manifest,
+                    wildcard_certs=[
+                        {
+                            "root_domain": "sites.example.invalid",
+                            "cert_pem": "-----BEGIN CERTIFICATE-----\nW\n-----END CERTIFICATE-----",
+                            "key_pem": "-----BEGIN EC PRIVATE KEY-----\nWK\n-----END EC PRIVATE KEY-----",
+                        }
+                    ],
+                ),
+                dict(
+                    base_manifest,
+                    custom_domains=[{"hostname": "shop.example.invalid", "action": "passthrough_cf"}],
+                ),
+                dict(
+                    base_manifest,
+                    custom_domains=[
+                        {
+                            "hostname": "shop.example.org",
+                            "action": "passthrough_cf",
+                            "origin_sni": "origin.example.invalid",
+                        }
+                    ],
+                ),
+            ]
+            for bad_manifest in bad_manifests:
+                with self.assertRaisesRegex(sync_edge.SyncError, "RFC 2606"):
+                    sync_edge.render_configs(bad_manifest, cfg, root / "certs")
 
 
 if __name__ == "__main__":

@@ -44,6 +44,7 @@ except ImportError:  # pragma: no cover - Windows fallback
 HOSTNAME_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
+RFC2606_RESERVED_TLDS = frozenset({"invalid", "example", "test", "localhost"})
 IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
 DEFAULT_API_SUBDOMAIN_LABEL_RE = re.compile(r"^api-s[0-9]+(?:-[0-9]+)?$")
 EDGE_PROBE_SUBDOMAIN_LABEL = "adty-edge-probe"
@@ -123,10 +124,20 @@ class EdgeConfig:
         )
 
 
+def _is_reserved_placeholder_host(host: str) -> bool:
+    normalized = host.strip().lower().rstrip(".")
+    if not normalized:
+        return False
+    tld = normalized.rsplit(".", 1)[-1]
+    return tld in RFC2606_RESERVED_TLDS
+
+
 def validate_hostname(raw: str) -> str:
     host = raw.strip().lower().rstrip(".")
     if not host or len(host) > 253 or not HOSTNAME_RE.match(host):
         raise SyncError(f"Invalid hostname in manifest: {raw!r}")
+    if _is_reserved_placeholder_host(host):
+        raise SyncError(f"Reserved RFC 2606 placeholder hostname rejected: {raw!r}")
     return host
 
 
@@ -211,6 +222,10 @@ def fetch_manifest(cfg: EdgeConfig, etag: str = "") -> tuple[int, str, dict[str,
     parsed = urllib.parse.urlparse(cfg.manifest_url)
     if parsed.scheme != "https" or not parsed.hostname:
         raise SyncError("ORIGIN_MANIFEST_URL must be an https:// URL")
+    if _is_reserved_placeholder_host(parsed.hostname):
+        raise SyncError(
+            f"ORIGIN_MANIFEST_URL uses reserved RFC 2606 placeholder hostname: {parsed.hostname!r}"
+        )
     try:
         port = parsed.port or 443
     except ValueError as exc:
