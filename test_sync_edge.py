@@ -1144,6 +1144,53 @@ class SyncEdgeTests(unittest.TestCase):
         publish_section = workflow.split("  publish:", 1)[1]
         self.assertIn("packages: write", publish_section)
 
+    def test_ghcr_workflow_smoke_script_valid_bash_and_python(self) -> None:
+        workflow_path = MODULE_PATH.parent / ".github" / "workflows" / "ghcr.yml"
+        lines = workflow_path.read_text(encoding="utf-8").splitlines()
+
+        # Extract the literal YAML `run: |` block for the smoke-test step using YAML block-scalar indentation rules.
+        smoke_idx = next(
+            i for i, line in enumerate(lines) if "Smoke test container Nginx bootstrap and healthz" in line
+        )
+        run_idx = next(i for i in range(smoke_idx + 1, len(lines)) if lines[i].lstrip().startswith("run: |"))
+        block_lines: list[str] = []
+        base_indent: int | None = None
+        for line in lines[run_idx + 1 :]:
+            if line.strip() == "":
+                block_lines.append("")
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if base_indent is None:
+                base_indent = indent
+            if indent < base_indent:
+                break
+            block_lines.append(line[base_indent:])
+        self.assertIsNotNone(base_indent)
+        run_script = "\n".join(block_lines).rstrip("\n") + "\n"
+
+        # Outer heredoc delimiter must be unindented so bash never silently swallows the rest of the smoke script.
+        smoke_match = re.search(r"<<'SMOKE_EOF'\n(.*?)\nSMOKE_EOF\n", run_script, re.DOTALL)
+        self.assertIsNotNone(smoke_match, "SMOKE_EOF heredoc missing or improperly indented")
+        assert smoke_match
+        inner_bash = smoke_match.group(1) + "\n"
+
+        # Every embedded Python snippet must compile cleanly (catches YAML-induced IndentationError before push).
+        py_match = re.search(r"python3 - <<'PY'\n(.*?)\nPY\n", inner_bash, re.DOTALL)
+        self.assertIsNotNone(py_match, "embedded python3 - <<'PY' block missing or improperly indented")
+        assert py_match
+        compile(py_match.group(1) + "\n", "<ghcr-smoke-healthz>", "exec")
+
+        if os.name != "nt":
+            for label, script in (("outer-run", run_script), ("inner-smoke", inner_bash)):
+                res = subprocess.run(
+                    ["bash", "-n"],
+                    input=script,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, f"{label} bash -n failed: {res.stderr}")
+
     @unittest.skipIf(os.name == "nt", "POSIX shell signal/exec test runs on Linux/macOS")
     def test_entrypoint_ipv6_brackets_and_graceful_sigterm_posix(self) -> None:
         repo_root = MODULE_PATH.parent
