@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
+import hashlib
 import http.client
 import json
 import math
@@ -152,8 +153,11 @@ def escape_nginx_regex(text: str) -> str:
 
 
 def safe_file_slug(name: str) -> str:
-    slug = re.sub(r"[^a-z0-9._-]", "_", name.lower())
-    return slug.strip("._") or "cert"
+    slug = re.sub(r"[^a-z0-9._-]", "_", name.lower()).strip("._") or "cert"
+    if len(slug) > 180:
+        digest = hashlib.sha256(name.lower().encode("utf-8")).hexdigest()[:16]
+        slug = f"{slug[:160].rstrip('._')}_{digest}"
+    return slug
 
 
 def parse_rejected_hosts(raw_entries: Any) -> tuple[str, ...]:

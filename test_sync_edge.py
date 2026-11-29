@@ -946,6 +946,26 @@ class SyncEdgeTests(unittest.TestCase):
         ):
             self.assertIn(container_directive, nginx_conf)
 
+        # P1-21: stream{} and http{} map/server_names hash buckets must accommodate 253-char FQDNs.
+        stream_block_match = re.search(r"stream \{(.*?)^\}", nginx_conf, re.DOTALL | re.MULTILINE)
+        http_block_match = re.search(r"http \{(.*?)^\}", nginx_conf, re.DOTALL | re.MULTILINE)
+        self.assertIsNotNone(stream_block_match)
+        self.assertIsNotNone(http_block_match)
+        assert stream_block_match and http_block_match
+        stream_block = stream_block_match.group(1)
+        http_block = http_block_match.group(1)
+        self.assertIn("map_hash_bucket_size 256;", stream_block)
+        self.assertIn("map_hash_max_size 16384;", stream_block)
+        self.assertIn("proxy_timeout 300s;", stream_block)
+        self.assertIn("map_hash_bucket_size 256;", http_block)
+        self.assertIn("map_hash_max_size 16384;", http_block)
+        self.assertIn("server_names_hash_bucket_size 256;", http_block)
+        self.assertIn("server_names_hash_max_size 16384;", http_block)
+
+        # P3-9: relax upstream proxy timeouts for long console/SSE responses.
+        self.assertIn("proxy_read_timeout 300s;", origin_proxy_conf)
+        self.assertIn("proxy_send_timeout 300s;", origin_proxy_conf)
+
         # F-P2-03: no forged CF-IPCountry "CN"; actively strip untrusted client header.
         self.assertNotIn('CF-IPCountry "CN"', origin_proxy_common)
         self.assertIn('proxy_set_header CF-IPCountry "";', origin_proxy_common)
@@ -1115,6 +1135,7 @@ class SyncEdgeTests(unittest.TestCase):
             self.assertRegex(ref, r"^[^@]+@[0-9a-f]{40}$", f"Unpinned action: {ref}")
         self.assertIn("bash -n entrypoint.sh", workflow)
         self.assertIn("/healthz", workflow)
+        self.assertIn("LONG_HOST", workflow)
         self.assertIn("! command -v certbot", workflow)
         top_section = workflow.split("jobs:", 1)[0]
         self.assertNotIn("packages: write", top_section)
@@ -1205,6 +1226,64 @@ class SyncEdgeTests(unittest.TestCase):
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=3)
+
+    def test_long_hostnames_render_and_stage_without_enametoolong(self) -> None:
+        long_term_host = ".".join(["a" * 55, "b" * 55, "c" * 55, "d" * 55, "example.org"])
+        long_pass_host = ".".join(["p" * 50, "q" * 50, "r" * 50, "s" * 50, "example.org"])
+        long_rejected_host = ".".join(["x" * 52, "y" * 52, "z" * 52, "w" * 52, "example.org"])
+        self.assertGreater(len(long_term_host), 220)
+        self.assertLessEqual(len(long_term_host), 253)
+        self.assertGreater(len(long_pass_host), 200)
+        self.assertLessEqual(len(long_pass_host), 253)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            nginx_conf = root / "nginx.conf"
+            nginx_conf.write_text((MODULE_PATH.parent / "nginx.conf").read_text(encoding="utf-8"), encoding="utf-8")
+            cfg = self._make_cfg(root, nginx_conf=nginx_conf)
+            manifest = {
+                "version": "v-long-hosts",
+                "edge_mainland_enabled": True,
+                "platform_root_domains": ["sites.example.net"],
+                "fallback_origin": "origin.example.net",
+                "cloudflare_cname_target": "edge.example.net",
+                "rejected_hosts": [long_rejected_host],
+                "wildcard_certs": [],
+                "custom_domains": [
+                    {
+                        "hostname": long_term_host,
+                        "action": "terminate",
+                        "cert_pem": "-----BEGIN CERTIFICATE-----\nLONG\n-----END CERTIFICATE-----",
+                        "key_pem": "-----BEGIN EC PRIVATE KEY-----\nLONGKEY\n-----END EC PRIVATE KEY-----",
+                    },
+                    {
+                        "hostname": long_pass_host,
+                        "action": "passthrough_cf",
+                    },
+                ],
+            }
+
+            files, certs, count = sync_edge.render_configs(manifest, cfg, root / "certs")
+            self.assertEqual(count, 2)
+            self.assertIn(f"{long_term_host} 127.0.0.1:8443;", files["stream-map.conf"])
+            self.assertIn(f"{long_pass_host} 127.0.0.1:8445;", files["stream-map.conf"])
+            self.assertIn(f"{long_rejected_host} 127.0.0.1:8444;", files["stream-map.conf"])
+            self.assertIn(f"{long_term_host} 1;", files["http80-hosts.conf"])
+            self.assertIn(f"{long_pass_host} 1;", files["http80-hosts.conf"])
+            self.assertIn(f"{long_rejected_host} 0;", files["http80-hosts.conf"])
+
+            site_rel_keys = [k for k in files if k.startswith("sites/")]
+            self.assertEqual(len(site_rel_keys), 1)
+            site_filename = pathlib.Path(site_rel_keys[0]).name
+            self.assertLess(len(site_filename), 200)
+            self.assertIn(f"server_name {long_term_host};", files[site_rel_keys[0]])
+            for slug in certs:
+                self.assertLess(len(slug), 190)
+
+            ok = mock.Mock(returncode=0, stderr="", stdout="")
+            with mock.patch.object(sync_edge.subprocess, "run", return_value=ok):
+                sync_edge.apply_and_reload(cfg, files, certs, reload_nginx=False)
+            self.assertTrue((root / site_rel_keys[0]).is_file())
 
 
 if __name__ == "__main__":
