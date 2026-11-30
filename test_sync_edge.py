@@ -986,7 +986,6 @@ class SyncEdgeTests(unittest.TestCase):
             "http2 on;",
             "error_log /dev/stderr warn;",
             "access_log /dev/stdout adty_edge;",
-            "limit_req_zone $binary_remote_addr zone=adty_edge_static:20m rate=60r/s;",
             "listen 127.0.0.1:8080;",
             "location = /healthz {",
             'return 200 "ok\\n";',
@@ -1050,11 +1049,11 @@ class SyncEdgeTests(unittest.TestCase):
         )
         self.assertNotIn("/etc/nginx/adty-edge/", origin_proxy_conf)
 
-        # F-P0-02: NO cache key may include $request_uri (prevents ?rand= DoS), and static/docs have limit_req.
+        # F-P0-02: NO cache key may include $request_uri (prevents ?rand= DoS).
         self.assertNotIn("$request_uri", origin_proxy_conf)
         self.assertIn('proxy_cache_key "$scheme$uri";', origin_proxy_conf)
         self.assertGreaterEqual(origin_proxy_conf.count('proxy_cache_key "$scheme$host$uri";'), 5)
-        self.assertGreaterEqual(origin_proxy_conf.count("limit_req zone=adty_edge_static"), 7)
+        self.assertNotRegex(nginx_conf + origin_proxy_conf, r"(?m)^\s*limit_(?:req|conn)(?:_zone)?\s")
         self.assertNotIn("proxy_cache_valid 404", origin_proxy_conf)
 
         # F-P3-03: case-insensitive partner docs block, and /docs/ omits `^~` so the regex takes precedence.
