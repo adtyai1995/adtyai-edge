@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import importlib.util
+import io
+import ipaddress
 import json
 import os
 import pathlib
@@ -32,7 +35,7 @@ class SyncEdgeTests(unittest.TestCase):
             "manifest_url": "https://origin.example.net/api/adty/internal/edge/manifest",
             "edge_token": "secret-token",
             "conf_dir": root,
-            "origin_connect_ip": "198.51.100.10",
+            "origin_connect_ip": "104.18.0.1",
             "nginx_bin": "nginx",
             "nginx_conf": root / "missing-nginx.conf",
             "nginx_reload_cmd": "nginx -s reload",
@@ -104,22 +107,25 @@ class SyncEdgeTests(unittest.TestCase):
             self.assertIn('set $adty_origin_sni "www.example.com";', main_conf)
             self.assertIn("ssl_session_tickets off;", main_conf)
             self.assertIn("set $adty_allow_partner_docs 1;", main_conf)
+            self.assertIn("include /etc/nginx/adty-edge-ro/origin-proxy.conf;", main_conf)
             self.assertNotIn("ssl http2", main_conf)
 
             shop_conf = files["sites/custom_shop.example.org.conf"]
             self.assertIn('set $adty_origin_sni "origin.example.net";', shop_conf)
             self.assertIn("set $adty_allow_partner_docs 0;", shop_conf)
+            self.assertIn("include /etc/nginx/adty-edge-ro/origin-proxy.conf;", shop_conf)
 
             wildcard_conf = files["sites/wildcard_sites.example.net.conf"]
             self.assertIn('set $adty_origin_sni "origin.example.net";', wildcard_conf)
             self.assertIn("set $adty_allow_partner_docs 0;", wildcard_conf)
+            self.assertIn("include /etc/nginx/adty-edge-ro/origin-proxy.conf;", wildcard_conf)
             self.assertIn(
                 "server_name ~^(?!api-s[0-9]+(-[0-9]+)?\\.)[a-z0-9-]+\\.sites\\.example\\.net$;",
                 wildcard_conf,
             )
 
             upstream_conf = files["origin-upstream.conf"]
-            self.assertIn("server 198.51.100.10:443 max_conns=200;", upstream_conf)
+            self.assertIn("server 104.18.0.1:443 max_conns=200;", upstream_conf)
 
     def test_partner_docs_fails_closed_when_is_main_site_and_main_site_host_absent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -632,8 +638,13 @@ class SyncEdgeTests(unittest.TestCase):
         base = {
             "ORIGIN_MANIFEST_URL": "https://origin.example.net/api/adty/internal/edge/manifest",
             "EDGE_TOKEN": "tok",
+            "ORIGIN_CONNECT_IP": "104.18.0.1",
         }
         invalid_cases = [
+            {"ORIGIN_CONNECT_IP": ""},
+            {"ORIGIN_CONNECT_IP": "origin.adtyaicf.top"},
+            {"ORIGIN_CONNECT_IP": "127.0.0.1"},
+            {"ORIGIN_CONNECT_IP": "198.51.100.10"},
             {"CERT_RETENTION_DAYS": "not-an-int"},
             {"HTTP_TIMEOUT": "abc"},
             {"MIN_DROP_RATIO": "not-a-float"},
@@ -648,10 +659,34 @@ class SyncEdgeTests(unittest.TestCase):
             with self.assertRaises(sync_edge.SyncError, msg=str(extra)):
                 sync_edge.EdgeConfig.from_env(env)
 
-        valid_cfg = sync_edge.EdgeConfig.from_env(dict(base, MIN_DROP_RATIO="1.0"))
+        env_missing_ip = {
+            "ORIGIN_MANIFEST_URL": base["ORIGIN_MANIFEST_URL"],
+            "EDGE_TOKEN": base["EDGE_TOKEN"],
+        }
+        with self.assertRaisesRegex(sync_edge.SyncError, "ORIGIN_CONNECT_IP"):
+            sync_edge.EdgeConfig.from_env(env_missing_ip)
+
+        valid_cfg = sync_edge.EdgeConfig.from_env(
+            dict(
+                base,
+                MIN_DROP_RATIO="1.0",
+                MAINLAND_HOST="CN.ADTYAICF.TOP.",
+                EDGE_NODE_IPS="1.1.1.1, 8.8.8.8",
+            )
+        )
         self.assertEqual(valid_cfg.min_drop_ratio, 1.0)
-        self.assertEqual(sync_edge.validate_connect_host("2001:db8::1"), "[2001:db8::1]")
-        self.assertEqual(sync_edge.validate_connect_host("[2001:db8::1]"), "[2001:db8::1]")
+        self.assertEqual(valid_cfg.conf_dir, pathlib.Path("/run/adty-edge"))
+        self.assertEqual(valid_cfg.ro_dir, pathlib.Path("/etc/nginx/adty-edge-ro"))
+        self.assertEqual(valid_cfg.mainland_host, "cn.adtyaicf.top")
+        self.assertEqual(valid_cfg.edge_node_ips, ("1.1.1.1", "8.8.8.8"))
+        self.assertEqual(
+            sync_edge.validate_connect_host("2606:4700:4700::1111"),
+            "[2606:4700:4700::1111]",
+        )
+        self.assertEqual(
+            sync_edge.validate_connect_host("[2606:4700:4700::1111]"),
+            "[2606:4700:4700::1111]",
+        )
 
     def test_fetch_manifest_enforces_max_size_and_valid_port(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -955,10 +990,15 @@ class SyncEdgeTests(unittest.TestCase):
             "listen 127.0.0.1:8080;",
             "location = /healthz {",
             'return 200 "ok\\n";',
-            "include /etc/nginx/adty-edge/listen-443.conf;",
-            "include /etc/nginx/adty-edge/listen-80.conf;",
+            "include /run/adty-edge/stream-map.conf;",
+            "include /run/adty-edge/listen-443.conf;",
+            "include /run/adty-edge/http80-hosts.conf;",
+            "include /run/adty-edge/origin-upstream.conf;",
+            "include /run/adty-edge/listen-80.conf;",
+            "include /run/adty-edge/sites/*.conf;",
         ):
             self.assertIn(container_directive, nginx_conf)
+        self.assertNotIn("/etc/nginx/adty-edge/", nginx_conf)
 
         # R1-P1-26: stream{} and http{} map/server_names hash buckets must be 512 to accommodate 253-byte FQDNs.
         stream_block_match = re.search(r"stream \{(.*?)^\}", nginx_conf, re.DOTALL | re.MULTILINE)
@@ -997,12 +1037,18 @@ class SyncEdgeTests(unittest.TestCase):
             "proxy_set_header X-Real-IP $remote_addr;",
             "proxy_set_header X-Forwarded-For $remote_addr;",
             "proxy_ssl_verify on;",
-            "proxy_ssl_trusted_certificate /etc/nginx/adty-edge/origin-ca-bundle.pem;",
+            "proxy_ssl_trusted_certificate /etc/nginx/adty-edge-ro/origin-ca-bundle.pem;",
             "proxy_ssl_verify_depth 3;",
             "proxy_hide_header Alt-Svc;",
         ):
             self.assertIn(common_directive, origin_proxy_common)
         self.assertNotIn("cloudflare-origin-ca.pem", origin_proxy_common)
+        self.assertNotIn("/etc/nginx/adty-edge/", origin_proxy_common)
+        self.assertEqual(
+            origin_proxy_conf.count("include /etc/nginx/adty-edge-ro/origin-proxy-common.inc;"),
+            9,
+        )
+        self.assertNotIn("/etc/nginx/adty-edge/", origin_proxy_conf)
 
         # F-P0-02: NO cache key may include $request_uri (prevents ?rand= DoS), and static/docs have limit_req.
         self.assertNotIn("$request_uri", origin_proxy_conf)
@@ -1031,7 +1077,8 @@ class SyncEdgeTests(unittest.TestCase):
         self.assertNotIn("location ^~ /docs/ {", origin_proxy_conf)
         self.assertIn("location /docs/ {", origin_proxy_conf)
 
-        # F-P0-02: /docs/assets/ separates white-label rewritten JS/hashmap (5m) from pure immutable assets (7d).
+        # F-P0-02 & R1-A-64: /docs/assets/ separates white-label rewritten JS (5m) from pure immutable assets (7d)
+        # and drops the dead /hashmap.json regex branch (/docs/hashmap.json is served by location /docs/).
         docs_assets_match = re.search(
             r"location \^~ /docs/assets/ \{(.*?)^\}", origin_proxy_conf, re.DOTALL | re.MULTILINE
         )
@@ -1039,6 +1086,7 @@ class SyncEdgeTests(unittest.TestCase):
         assert docs_assets_match
         docs_assets_block = docs_assets_match.group(1)
         self.assertIn("location ~* guides_partner {", docs_assets_block)
+        self.assertNotIn("hashmap.json", docs_assets_block)
 
         wl_match = re.search(
             r"location ~\*\s+(\([^\s]+\)\$)\s*\{(.*?)\n    \}", docs_assets_block, re.DOTALL
@@ -1056,7 +1104,6 @@ class SyncEdgeTests(unittest.TestCase):
             "/docs/assets/chunks/@localSearchIndexzh-cn.d4e5f6.js",
             "/docs/assets/index.md.a1b2c3.js",
             "/docs/assets/zh-cn_integrations_advanced_index.md.a1b2c3.lean.js",
-            "/docs/assets/hashmap.json",
         ):
             self.assertIsNotNone(wl_re.search(wl_path), wl_path)
         for immutable_path in (
@@ -1064,6 +1111,7 @@ class SyncEdgeTests(unittest.TestCase):
             "/docs/assets/app.a1b2c3.js",
             "/docs/assets/chunks/framework.a1b2c3.js",
             "/docs/assets/inter-roman-latin.a1b2c3.woff2",
+            "/docs/assets/hashmap.json",
         ):
             self.assertIsNone(wl_re.search(immutable_path), immutable_path)
         # Outer /docs/assets/ keeps 7d for pure immutable hashed assets.
@@ -1092,7 +1140,35 @@ class SyncEdgeTests(unittest.TestCase):
             ctx = ssl.create_default_context()
             ctx.load_verify_locations(cafile=str(cert_path))
 
-        # F-P1-05: Zero leaked real production domains across public repo files.
+        # R1-A-64: Private repository preserves real default infrastructure domains (secrets & VPS IP stay blank placeholders)
+        # while keeping zero legacy certbot remnants across all repository files.
+        env_example = (repo_root / ".env.example").read_text(encoding="utf-8")
+        for expected_env in (
+            "ORIGIN_HOST=origin.adtyaicf.top",
+            "ORIGIN_MANIFEST_URL=https://origin.adtyaicf.top/api/adty/internal/edge/manifest",
+            "MAINLAND_HOST=cn.adtyaicf.top",
+            "EDGE_IMAGE=ghcr.io/adtyai1995/adtyai-edge:sha-0000000",
+        ):
+            self.assertIn(expected_env, env_example)
+        self.assertRegex(env_example, r"(?m)^ORIGIN_CONNECT_IP=\s*$")
+        self.assertRegex(env_example, r"(?m)^EDGE_TOKEN=\s*$")
+        self.assertNotIn("origin.example.com", env_example)
+        self.assertNotIn(".invalid", env_example)
+
+        readme = (repo_root / "README.md").read_text(encoding="utf-8")
+        for expected_readme in (
+            "origin.adtyaicf.top",
+            "cn.adtyaicf.top",
+            "edge.adtyaicf.top",
+            "adtyai-fz.top",
+            "www.adtyai.com",
+            "/etc/nginx/adty-edge-ro",
+            "/run/adty-edge",
+        ):
+            self.assertIn(expected_readme, readme)
+        self.assertNotIn("origin.example.com", readme)
+        self.assertNotIn("cn.example.net", readme)
+
         for filename in (
             ".env.example",
             "README.md",
@@ -1105,14 +1181,17 @@ class SyncEdgeTests(unittest.TestCase):
             "sync-edge.py",
         ):
             content = (repo_root / filename).read_text(encoding="utf-8")
-            for leaked in ("adtyaicf.top", "adtyai-fz.top", "adtyai.com"):
-                self.assertNotIn(leaked, content, f"{filename} leaked {leaked}")
             for legacy_certbot in ("/etc/letsencrypt", "APEX_REDIRECT_HOST", "http80-extra"):
                 self.assertNotIn(legacy_certbot, content, f"{filename} still contains {legacy_certbot}")
 
-        # F-P2-01 & F-P2-04: Dockerfile has no certbot/curl and HEALTHCHECK hits 127.0.0.1:8080/healthz.
+        # F-P2-01, F-P2-04 & R1-A-43: Dockerfile separates RO assets from runtime dir, has no certbot/curl,
+        # and HEALTHCHECK hits 127.0.0.1:8080/healthz.
         dockerfile = (repo_root / "Dockerfile").read_text(encoding="utf-8")
         self.assertIn("FROM nginx:1.28-bookworm", dockerfile)
+        self.assertIn("EDGE_RO_DIR=/etc/nginx/adty-edge-ro", dockerfile)
+        self.assertIn("EDGE_CONF_DIR=/run/adty-edge", dockerfile)
+        self.assertIn("ORIGIN_CA_FILE=/etc/nginx/adty-edge-ro/origin-ca-bundle.pem", dockerfile)
+        self.assertNotIn("/etc/nginx/adty-edge/", dockerfile)
         self.assertNotIn("curl", dockerfile)
         self.assertNotIn("certbot", dockerfile)
         self.assertNotIn("adty-acme", dockerfile)
@@ -1128,17 +1207,41 @@ class SyncEdgeTests(unittest.TestCase):
         self.assertIn("/healthz", hc_code)
         self.assertNotIn("8443", hc_code)
 
-        # F-P1-05 & F-P2-04: compose.yaml is stateless, avoids :latest, and sets container hardening.
+        # R1-A-43: compose.yaml enforces read_only, minimal capabilities, tmpfs /run & /run/adty-edge & /tmp,
+        # non-tmpfs disk volume for /var/cache/nginx, and immutable sha- image pinning (no :latest or default :main).
         compose = (repo_root / "compose.yaml").read_text(encoding="utf-8")
         self.assertNotIn(":latest", compose)
-        self.assertNotIn("volumes:", compose)
-        self.assertIn("${EDGE_IMAGE:-ghcr.io/adtyai1995/adtyai-edge:main}", compose)
+        self.assertNotIn(":-ghcr.io/adtyai1995/adtyai-edge:main", compose)
+        self.assertIn("${EDGE_IMAGE:?", compose)
+        self.assertIn("sha-", compose)
+        self.assertIn("read_only: true", compose)
         self.assertIn("stop_grace_period: 30s", compose)
         self.assertIn("pids_limit: 256", compose)
         self.assertIn("no-new-privileges:true", compose)
+        self.assertIn("cap_drop:", compose)
+        self.assertIn("- ALL", compose)
+        self.assertIn("cap_add:", compose)
+        for cap in ("NET_BIND_SERVICE", "CHOWN", "SETUID", "SETGID"):
+            self.assertIn(f"- {cap}", compose)
+        self.assertNotIn("DAC_OVERRIDE", compose)
+        self.assertIn("tmpfs:", compose)
+        self.assertIn("/run:rw,noexec,nosuid", compose)
+        self.assertIn("/run/adty-edge:rw,noexec,nosuid", compose)
+        self.assertIn("/tmp:rw,noexec,nosuid", compose)
+        tmpfs_section = compose.split("tmpfs:", 1)[1].split("volumes:", 1)[0]
+        self.assertNotIn("/var/cache/nginx", tmpfs_section)
+        self.assertNotIn("/etc/nginx/adty-edge", tmpfs_section)
+        self.assertIn("edge_cache:/var/cache/nginx", compose)
 
-        # F-P1-04: entrypoint.sh registers trap BEFORE any sync, tracks child PIDs, and brackets IPv6.
+        # F-P1-04 & R1-A-43: entrypoint.sh registers trap BEFORE sync, uses /run/adty-edge,
+        # strictly validates public ORIGIN_CONNECT_IP (no 127.0.0.1 fallback), and avoids recursive chown -R.
         entrypoint = (repo_root / "entrypoint.sh").read_text(encoding="utf-8")
+        self.assertIn('CONF_DIR="${EDGE_CONF_DIR:-/run/adty-edge}"', entrypoint)
+        self.assertNotIn("ORIGIN_CONNECT_IP:-127.0.0.1", entrypoint)
+        self.assertNotIn('BOOTSTRAP_UPSTREAM="127.0.0.1"', entrypoint)
+        self.assertIn("ipaddress.ip_address", entrypoint)
+        self.assertIn("is_global", entrypoint)
+        self.assertNotIn("chown -R", entrypoint)
         self.assertLess(
             entrypoint.index("trap cleanup SIGTERM SIGINT"),
             entrypoint.index("run_sync --no-reload"),
@@ -1146,9 +1249,9 @@ class SyncEdgeTests(unittest.TestCase):
         self.assertIn("SYNC_PID=$!", entrypoint)
         self.assertIn("SLEEP_PID=$!", entrypoint)
         self.assertIn('kill -TERM "${SYNC_PID}"', entrypoint)
-        self.assertIn('BOOTSTRAP_UPSTREAM="[${BOOTSTRAP_UPSTREAM}]"', entrypoint)
 
-        # GitHub Actions workflow pins all actions to 40-char SHAs, runs bash -n, verifies healthz & no certbot.
+        # GitHub Actions workflow pins all actions to 40-char SHAs, disables :latest, separates RO/runtime dirs in smoke,
+        # runs bash -n, verifies healthz & no certbot.
         workflow = (repo_root / ".github" / "workflows" / "ghcr.yml").read_text(encoding="utf-8")
         uses_refs = re.findall(r"uses:\s*([^\s#]+)", workflow)
         self.assertGreaterEqual(len(uses_refs), 6)
@@ -1159,6 +1262,11 @@ class SyncEdgeTests(unittest.TestCase):
         self.assertIn("LONG_HOST", workflow)
         self.assertIn('test "${#LONG_HOST}" -eq 253', workflow)
         self.assertIn("! command -v certbot", workflow)
+        self.assertIn("--read-only", workflow)
+        self.assertIn("--cap-drop ALL", workflow)
+        self.assertIn("/run/adty-edge/", workflow)
+        self.assertIn("/etc/nginx/adty-edge-ro/", workflow)
+        self.assertNotIn("/etc/nginx/adty-edge/", workflow)
         top_section = workflow.split("jobs:", 1)[0]
         self.assertNotIn("packages: write", top_section)
         self.assertIn("concurrency:", top_section)
@@ -1173,6 +1281,8 @@ class SyncEdgeTests(unittest.TestCase):
         publish_section = workflow.split("  publish:", 1)[1]
         self.assertIn("packages: write", publish_section)
         self.assertIn("timeout-minutes: 30", publish_section)
+        self.assertIn("latest=false", publish_section)
+        self.assertNotIn("value=latest", publish_section)
 
     def test_ghcr_workflow_smoke_script_valid_bash_and_python(self) -> None:
         workflow_path = MODULE_PATH.parent / ".github" / "workflows" / "ghcr.yml"
@@ -1244,7 +1354,7 @@ class SyncEdgeTests(unittest.TestCase):
         )
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
 
-        # 2) Bare IPv6 ORIGIN_CONNECT_IP is bracketed and SIGTERM interrupts initial sync cleanly.
+        # 2) Bare public IPv6 ORIGIN_CONNECT_IP is bracketed, invalid values fail fast, and SIGTERM interrupts sync.
         with tempfile.TemporaryDirectory() as tmp:
             td = pathlib.Path(tmp)
             fake_bin = td / "bin"
@@ -1254,11 +1364,15 @@ class SyncEdgeTests(unittest.TestCase):
             started_flag = td / "sync_started"
             (fake_bin / "python3").write_text(
                 "#!/usr/bin/env bash\n"
-                "sleep 30 >/dev/null 2>&1 &\n"
-                "child=$!\n"
-                f"trap 'echo GOT_SIGTERM > \"{sig_log}\"; kill $child 2>/dev/null || true; exit 143' TERM\n"
-                f"echo STARTED > \"{started_flag}\"\n"
-                "wait $child\n",
+                'if [ "${1:-}" = "/opt/adtyai-edge/sync-edge.py" ]; then\n'
+                "  sleep 30 >/dev/null 2>&1 &\n"
+                "  child=$!\n"
+                f'  trap \'echo GOT_SIGTERM > "{sig_log}"; kill $child 2>/dev/null || true; exit 143\' TERM\n'
+                f'  echo STARTED > "{started_flag}"\n'
+                "  wait $child\n"
+                "  exit $?\n"
+                "fi\n"
+                f'exec "{sys.executable}" "$@"\n',
                 encoding="utf-8",
             )
             (fake_bin / "nginx").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
@@ -1267,23 +1381,33 @@ class SyncEdgeTests(unittest.TestCase):
 
             ep_copy = td / "entrypoint.sh"
             ep_copy.write_text(
-                ep_src.replace("/var/cache/nginx/adty-static", str(td / "cache-static")).replace(
-                    "/var/cache/nginx/adty-assets", str(td / "cache-assets")
-                ),
+                ep_src.replace("/var/cache/nginx/", str(td / "cache") + "/"),
                 encoding="utf-8",
             )
             os.chmod(ep_copy, 0o755)
 
             conf_dir = td / "conf"
-            env = dict(
+            base_env = dict(
                 os.environ,
                 PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
                 EDGE_CONF_DIR=str(conf_dir),
-                ORIGIN_MANIFEST_URL="https://origin.example.com/api/adty/internal/edge/manifest",
-                ORIGIN_CONNECT_IP="2001:db8::1",
+                ORIGIN_MANIFEST_URL="https://origin.adtyaicf.top/api/adty/internal/edge/manifest",
                 EDGE_TOKEN="secret-token",
                 ENABLE_IPV6="0",
             )
+
+            for bad_ip in ("", "127.0.0.1", "10.0.0.1", "198.51.100.10", "2001:db8::1", "origin.adtyaicf.top"):
+                bad_res = subprocess.run(
+                    ["bash", str(ep_copy)],
+                    env=dict(base_env, ORIGIN_CONNECT_IP=bad_ip),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5,
+                )
+                self.assertNotEqual(bad_res.returncode, 0, f"expected failure for {bad_ip!r}")
+
+            env = dict(base_env, ORIGIN_CONNECT_IP="2606:4700:4700::1111")
             t0 = time.monotonic()
             proc = subprocess.Popen(
                 ["bash", str(ep_copy)],
@@ -1300,7 +1424,7 @@ class SyncEdgeTests(unittest.TestCase):
                 self.assertTrue(started_flag.exists(), "initial sync subprocess did not start")
 
                 upstream = (conf_dir / "origin-upstream.conf").read_text(encoding="utf-8")
-                self.assertIn("server [2001:db8::1]:443 max_conns=200;", upstream)
+                self.assertIn("server [2606:4700:4700::1111]:443 max_conns=200;", upstream)
 
                 proc.send_signal(signal.SIGTERM)
                 stdout, stderr = proc.communicate(timeout=5)
@@ -1459,7 +1583,7 @@ class SyncEdgeTests(unittest.TestCase):
             self.assertEqual(sync_edge.validate_hostname(ok_host), ok_host)
 
         for bad_connect in ("origin.example.invalid", "db.localhost", "probe.test", "edge.example"):
-            with self.assertRaisesRegex(sync_edge.SyncError, "RFC 2606", msg=bad_connect):
+            with self.assertRaisesRegex(sync_edge.SyncError, "hostnames are forbidden", msg=bad_connect):
                 sync_edge.validate_connect_host(bad_connect)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1523,6 +1647,272 @@ class SyncEdgeTests(unittest.TestCase):
             for bad_manifest in bad_manifests:
                 with self.assertRaisesRegex(sync_edge.SyncError, "RFC 2606"):
                     sync_edge.render_configs(bad_manifest, cfg, root / "certs")
+
+    def test_origin_connect_ip_strict_global_public_validation(self) -> None:
+        # Global public IPv4/IPv6 literals are accepted and normalized.
+        self.assertEqual(sync_edge.validate_connect_host("1.1.1.1"), "1.1.1.1")
+        self.assertEqual(sync_edge.validate_connect_host(" 8.8.8.8 "), "8.8.8.8")
+        self.assertEqual(sync_edge.validate_connect_host("104.18.0.1"), "104.18.0.1")
+        self.assertEqual(
+            sync_edge.validate_connect_host("2606:4700:4700::1111"),
+            "[2606:4700:4700::1111]",
+        )
+        self.assertEqual(
+            sync_edge.validate_connect_host("[2606:4700:4700::1111]"),
+            "[2606:4700:4700::1111]",
+        )
+        self.assertEqual(
+            sync_edge.validate_connect_host("2001:4860:4860:0000:0000:0000:0000:8888"),
+            "[2001:4860:4860::8888]",
+        )
+
+        # Empty, hostnames, multi-values, and bracketed IPv4 are rejected.
+        for bad_literal in (
+            "",
+            "   ",
+            "origin.adtyaicf.top",
+            "origin.example.com",
+            "localhost",
+            "1.1.1.1,8.8.8.8",
+            "1.1.1.1 8.8.8.8",
+            "[1.1.1.1]",
+            "999.1.1.1",
+        ):
+            with self.assertRaises(sync_edge.SyncError, msg=bad_literal):
+                sync_edge.validate_connect_host(bad_literal)
+
+        # Private, loopback, link-local, CGNAT, multicast, reserved, unspecified,
+        # RFC 5737 / RFC 3849 documentation ranges, and IPv4-mapped loopback are rejected.
+        for non_public in (
+            "127.0.0.1",
+            "::1",
+            "[::1]",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "169.254.1.1",
+            "fe80::1",
+            "fc00::1",
+            "fd12:3456:789a::1",
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+            "240.0.0.1",
+            "192.0.2.1",
+            "198.51.100.10",
+            "203.0.113.1",
+            "2001:db8::1",
+            "[2001:db8::1]",
+            "::ffff:127.0.0.1",
+        ):
+            with self.assertRaisesRegex(sync_edge.SyncError, "non-public", msg=non_public):
+                sync_edge.validate_connect_host(non_public)
+
+        # Direct EdgeConfig construction also rejects empty or non-public origin_connect_ip.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for bad_ip in ("", "127.0.0.1", "198.51.100.10", "origin.adtyaicf.top"):
+                with self.assertRaises(sync_edge.SyncError, msg=bad_ip):
+                    self._make_cfg(root, origin_connect_ip=bad_ip)
+
+    def test_passthrough_cf_anti_loop_guard_rejects_loops_without_breaking_valid_sites(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            valid_cert = "-----BEGIN CERTIFICATE-----\nVALID\n-----END CERTIFICATE-----"
+            valid_key = "-----BEGIN EC PRIVATE KEY-----\nVALIDKEY\n-----END EC PRIVATE KEY-----"
+
+            def base_manifest(**overrides: object) -> dict[str, object]:
+                data: dict[str, object] = {
+                    "version": "v-loop",
+                    "edge_mainland_enabled": True,
+                    "main_site_host": "www.adtyai.com",
+                    "platform_root_domains": ["adtyai-fz.top", "pending-fz.top"],
+                    "platform_subdomains_enforced": True,
+                    "platform_subdomains": ["shop.adtyai-fz.top", "wait.pending-fz.top"],
+                    "fallback_origin": "origin.adtyaicf.top",
+                    "cloudflare_cname_target": "edge.adtyaicf.top",
+                    "wildcard_certs": [
+                        {
+                            "root_domain": "adtyai-fz.top",
+                            "cert_pem": valid_cert,
+                            "key_pem": valid_key,
+                        }
+                    ],
+                    "custom_domains": [
+                        {
+                            "hostname": "www.adtyai.com",
+                            "action": "terminate",
+                            "is_main_site": True,
+                            "cert_pem": valid_cert,
+                            "key_pem": valid_key,
+                        },
+                        {
+                            "hostname": "pending.brand.com",
+                            "action": "passthrough_cf",
+                        },
+                    ],
+                }
+                data.update(overrides)
+                return data
+
+            # 1) Default cf_target matches manifest mainland_target (case-insensitive, trailing dot).
+            cfg = self._make_cfg(root)
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                files, certs, count = sync_edge.render_configs(
+                    base_manifest(
+                        mainland_target="cn.adtyaicf.top",
+                        cloudflare_cname_target="CN.ADTYAICF.TOP.",
+                    ),
+                    cfg,
+                    root / "certs",
+                )
+            warn_out = stderr_buf.getvalue()
+            self.assertIn("WARNING:", warn_out)
+            self.assertIn("mainland_target", warn_out)
+            self.assertIn("pending.brand.com", warn_out)
+            # Valid terminate sites remain intact while passthrough entries are refused.
+            self.assertEqual(count, 2)  # shop.adtyai-fz.top + www.adtyai.com
+            self.assertIn("custom_www.adtyai.com", certs)
+            self.assertIn("wildcard_adtyai-fz.top", certs)
+            self.assertIn("www.adtyai.com 127.0.0.1:8443;", files["stream-map.conf"])
+            self.assertIn("shop.adtyai-fz.top 127.0.0.1:8443;", files["stream-map.conf"])
+            self.assertIn("default 127.0.0.1:8444;", files["stream-map.conf"])
+            self.assertNotIn("cn.adtyaicf.top", files["stream-map.conf"])
+            self.assertNotIn("pending.brand.com 127.0.0.1:8445;", files["stream-map.conf"])
+            self.assertNotIn("pending.brand.com 1;", files["http80-hosts.conf"])
+            self.assertNotIn("wait.pending-fz.top 127.0.0.1:8445;", files["stream-map.conf"])
+            self.assertNotIn("wait.pending-fz.top 1;", files["http80-hosts.conf"])
+
+            # 2) MAINLAND_HOST from EdgeConfig blocks default cf_target loop even without manifest mainland_target.
+            cfg_env_ml = self._make_cfg(root, mainland_host="cn.adtyaicf.top")
+            stderr_buf = io.StringIO()
+            with contextlib.redirect_stderr(stderr_buf):
+                files_env, _, count_env = sync_edge.render_configs(
+                    base_manifest(cloudflare_cname_target="cn.adtyaicf.top"),
+                    cfg_env_ml,
+                    root / "certs",
+                )
+            self.assertIn("WARNING:", stderr_buf.getvalue())
+            self.assertEqual(count_env, 2)
+            self.assertNotIn("pending.brand.com 127.0.0.1:8445;", files_env["stream-map.conf"])
+            self.assertIn("www.adtyai.com 127.0.0.1:8443;", files_env["stream-map.conf"])
+
+            # 3) IP upstream matching edge_node_ips, origin_connect_ip, or non-public IP is rejected.
+            for bad_ip_target, expected_hint in (
+                ("1.1.1.1", "edge_node_ips"),
+                ("8.8.8.8", "edge_node_ips"),
+                ("104.18.0.1", "origin_connect_ip"),
+                ("127.0.0.1", "not a global public IP"),
+                ("10.0.0.5", "not a global public IP"),
+                ("198.51.100.10", "not a global public IP"),
+                ("::1", "not a global public IP"),
+                ("[fe80::1]", "not a global public IP"),
+            ):
+                cfg_ips = self._make_cfg(root, edge_node_ips=("8.8.8.8",))
+                stderr_buf = io.StringIO()
+                with contextlib.redirect_stderr(stderr_buf):
+                    files_ip, _, count_ip = sync_edge.render_configs(
+                        base_manifest(
+                            edge_node_ips=["1.1.1.1"],
+                            cloudflare_cname_target=bad_ip_target,
+                        ),
+                        cfg_ips,
+                        root / "certs",
+                    )
+                self.assertIn(expected_hint, stderr_buf.getvalue(), msg=bad_ip_target)
+                self.assertEqual(count_ip, 2, msg=bad_ip_target)
+                self.assertIn("www.adtyai.com 127.0.0.1:8443;", files_ip["stream-map.conf"])
+                self.assertNotIn("pending.brand.com 127.0.0.1:8445;", files_ip["stream-map.conf"])
+
+            # 4) Per-entry passthrough_target isolates bad entries without breaking valid passthrough_cf or terminate sites.
+            cfg_per_item = self._make_cfg(root, mainland_host="cn.adtyaicf.top")
+            stderr_buf = io.StringIO()
+            with mock.patch.object(
+                sync_edge,
+                "_resolve_host_ips",
+                return_value={ipaddress.ip_address("104.18.0.2")},
+            ), contextlib.redirect_stderr(stderr_buf):
+                files_mix, _, count_mix = sync_edge.render_configs(
+                    base_manifest(
+                        edge_node_ips=["1.1.1.1"],
+                        custom_domains=[
+                            {
+                                "hostname": "www.adtyai.com",
+                                "action": "terminate",
+                                "is_main_site": True,
+                                "cert_pem": valid_cert,
+                                "key_pem": valid_key,
+                            },
+                            {
+                                "hostname": "good-pass.brand.com",
+                                "action": "passthrough_cf",
+                            },
+                            {
+                                "hostname": "loop-ml.brand.com",
+                                "action": "passthrough_cf",
+                                "passthrough_target": "cn.adtyaicf.top",
+                            },
+                            {
+                                "hostname": "loop-edge-ip.brand.com",
+                                "action": "passthrough_cf",
+                                "passthrough_target": "1.1.1.1",
+                            },
+                            {
+                                "hostname": "loop-private-ip.brand.com",
+                                "action": "passthrough_cf",
+                                "passthrough_target": "192.168.1.10",
+                            },
+                            {
+                                "hostname": "loop-self.brand.com",
+                                "action": "passthrough_cf",
+                                "passthrough_target": "loop-self.brand.com",
+                            },
+                            {
+                                "hostname": "custom-pub-ip.brand.com",
+                                "action": "passthrough_cf",
+                                "passthrough_target": "104.18.0.9",
+                            },
+                        ],
+                    ),
+                    cfg_per_item,
+                    root / "certs",
+                )
+            mix_warn = stderr_buf.getvalue()
+            for blocked in (
+                "loop-ml.brand.com",
+                "loop-edge-ip.brand.com",
+                "loop-private-ip.brand.com",
+                "loop-self.brand.com",
+            ):
+                self.assertIn(blocked, mix_warn)
+                self.assertNotIn(f"{blocked} 127.0.0.1:8445;", files_mix["stream-map.conf"])
+                self.assertNotIn(f"{blocked} 1;", files_mix["http80-hosts.conf"])
+            # Valid sites (shop, wait, www, good-pass, custom-pub-ip) all render cleanly.
+            self.assertEqual(count_mix, 5)
+            self.assertIn("www.adtyai.com 127.0.0.1:8443;", files_mix["stream-map.conf"])
+            self.assertIn("good-pass.brand.com 127.0.0.1:8445;", files_mix["stream-map.conf"])
+            self.assertIn("custom-pub-ip.brand.com 104.18.0.9:443;", files_mix["stream-map.conf"])
+            self.assertIn("custom-pub-ip.brand.com 127.0.0.1:8445;", files_mix["stream-map.conf"])
+            self.assertIn("default edge.adtyaicf.top:443;", files_mix["stream-map.conf"])
+
+            # 5) Hostname resolving to an edge node IP is rejected by DNS-based anti-loop guard.
+            stderr_buf = io.StringIO()
+            with mock.patch.object(
+                sync_edge,
+                "_resolve_host_ips",
+                return_value={ipaddress.ip_address("1.1.1.1")},
+            ), contextlib.redirect_stderr(stderr_buf):
+                files_dns, _, count_dns = sync_edge.render_configs(
+                    base_manifest(edge_node_ips=["1.1.1.1"]),
+                    cfg,
+                    root / "certs",
+                )
+            self.assertIn("resolves to edge node IP 1.1.1.1", stderr_buf.getvalue())
+            self.assertEqual(count_dns, 2)
+            self.assertNotIn("pending.brand.com 127.0.0.1:8445;", files_dns["stream-map.conf"])
+            self.assertIn("www.adtyai.com 127.0.0.1:8443;", files_dns["stream-map.conf"])
 
 
 if __name__ == "__main__":

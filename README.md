@@ -2,17 +2,17 @@
 
 ADTY AI 中国大陆首页加速无状态香港边缘节点（Stateless Hong Kong Edge Node）。
 
-本仓库只包含公开的 Nginx 配置模板与定时同步脚本，**不包含任何证书、密钥、数据库或业务数据**。所有网站证书（主站、平台通配域名、分站自定义域名）与域名路由清单均由源站 `adtyai-api` 进程内 ACME 控制面统一签发并加密存库；任意新香港 VPS 启动本容器后会在数秒内自动拉取清单并上线，更换机器、扩容多节点均零数据迁移。
+本私有仓库只包含 Nginx 配置模板与定时同步脚本，**不包含任何证书、密钥、数据库或业务数据**。所有网站证书（主站 `www.adtyai.com`、平台通配域名 `*.adtyai-fz.top`、分站自定义域名）与域名路由清单均由源站 `adtyai-api`（默认回源域 `origin.adtyaicf.top`，大陆入口 `cn.adtyaicf.top`，Cloudflare 回落目标 `edge.adtyaicf.top`）进程内 ACME 控制面统一签发并加密存库；任意新香港 VPS 启动本容器后会在数秒内自动拉取清单并上线，更换机器、扩容多节点均零数据迁移。
 
 ## 特性
 
-- **100% 真无状态**：不安装 `certbot`、不挂载任何数据卷、不保存持久数据；容器删掉或换一台新香港 VPS，3 行配置启动即自动恢复全部主站/分站网站证书与路由。
-- **零信任严格回源**：离线打包系统 CA + Cloudflare Origin CA **RSA / ECC 双根证书**组合包（`origin-ca-bundle.pem`），同时支持回源校验 Cloudflare Origin CA（RSA/ECC）与 Let's Encrypt 源站证书（`proxy_ssl_verify on`），且不伪造 `CF-IPCountry`。
-- **SNI 精准分流与 Fail-Closed 白名单**：
-  - 网站域名（主站可选网站域名、平台在营子域白名单与探活主机、已签发边缘证书的自定义网站域名）→ 本机 TLS 终结 + `/static/` 30 天跨站共享缓存 + `/docs/assets/` 纯哈希静态资产 7 天按 `$host` 隔离缓存 + 白标重写文档 JS/搜索索引与 `/docs/` HTML 5 分钟按 `$host` 隔离短缓存（缓存键去除任意 query 参数防缓存击穿，屏蔽非主站合伙人文档路径）。
-  - 证书尚未就绪的网站域名 → HTTP 80 自动 301 跳转 HTTPS，443 原始 TLS 流透传 Cloudflare（不中断访问）。
-  - 未知域名、0 分站随机泛域与全部 API 域名（`api-sN.*` 等）→ `ssl_reject_handshake` 直接拒绝，绝不暴露源站也不代理 AI API。
-- **预检原子热重载与防误删保护**：每分钟通过 `ETag / 304` 增量拉取清单，变更先在临时目录渲染并用 `nginx -t -c` 预检通过后再原子切换并热重载，失败自动回滚到上一份可用配置，并具备大规模域名骤降保护与 `127.0.0.1:8080/healthz` 轻量探活。
+- **100% 真无状态与容器安全基线**：不安装 `certbot` 与 `curl`，不保存持久业务数据；镜像内置只读资产（`origin-proxy.conf`、`origin-proxy-common.inc`、双 Origin CA 与 `origin-ca-bundle.pem`）固定位于 `/etc/nginx/adty-edge-ro`（只读），运行时配置与证书同步目录独立挂载于 `tmpfs /run/adty-edge`，`/run` 与 `/tmp` 挂载 `tmpfs`，`/var/cache/nginx` 使用非持久普通磁盘缓存卷（可随时清空重建，严禁放 `tmpfs`）；编排默认启用 `read_only: true`、`no-new-privileges:true`、`cap_drop: [ALL]` 与最小 `cap_add: [NET_BIND_SERVICE, CHOWN, SETUID, SETGID]`，生产镜像强制锁定不可变 `sha-<7位>` 标签（禁用 `:latest`）。
+- **零信任严格回源与 `ORIGIN_CONNECT_IP` 强校验**：离线打包系统 CA + Cloudflare Origin CA **RSA / ECC 双根证书**组合包（`/etc/nginx/adty-edge-ro/origin-ca-bundle.pem`），同时支持回源校验 Cloudflare Origin CA（RSA/ECC）与 Let's Encrypt 源站证书（`proxy_ssl_verify on`），且不伪造 `CF-IPCountry`。启动脚本与 `sync-edge.py` 强制校验 `ORIGIN_CONNECT_IP` 非空且为单个全局公网 IPv4/IPv6（拒绝域名、私网、回环及保留网段），严禁回退 `127.0.0.1` 或域名解析。
+- **SNI 精准分流、Fail-Closed 白名单与 `passthrough_cf` 防环校验**：
+  - 网站域名（主站可选网站域名 `www.adtyai.com`、平台在营子域白名单 `*.adtyai-fz.top` 与探活主机、已签发边缘证书的自定义网站域名）→ 本机 TLS 终结 + `/static/` 30 天跨站共享缓存 + `/docs/assets/` 纯哈希静态资产 7 天按 `$host` 隔离缓存 + 白标重写文档 JS/搜索索引与 `/docs/` HTML（含 `/docs/hashmap.json`）5 分钟按 `$host` 隔离短缓存（缓存键去除任意 query 参数防缓存击穿，屏蔽非主站合伙人文档路径）。
+  - 证书尚未就绪的网站域名 → HTTP 80 自动 301 跳转 HTTPS，443 原始 TLS 流透传 Cloudflare（默认目标 `edge.adtyaicf.top`）；同步渲染前强制执行防环校验，若上游目标等于 `mainland_target` / `MAINLAND_HOST`（如 `cn.adtyaicf.top`）、命中 `edge_node_ips` / `origin_connect_ip` 或为非全局公网 IP，立即拒绝渲染该条 `passthrough_cf` 并输出明确告警日志，不影响其余合法站点同步。
+  - 未知域名、0 分站随机泛域与全部 API 域名（`api-sN.adtyai-fz.top`、`api.adtyai.com` 等）→ `ssl_reject_handshake` 直接拒绝，绝不暴露源站也不代理 AI API。
+- **预检原子热重载与防误删保护**：每分钟通过 `ETag / 304` 增量拉取清单，变更先在临时目录渲染并用 `nginx -t -c` 预检通过后再原子切换并热重载，失败自动回滚到上一份可用配置，并具备大规模域名骤降保护与 `127.0.0.1:8080/healthz` 轻量探活；同时持续拦截 `.invalid` / `.example` / `.test` / `.localhost` 四类 RFC 2606 保留占位域。
 
 ## 快速部署（新香港 VPS 3 分钟上线）
 
@@ -22,21 +22,21 @@ ADTY AI 中国大陆首页加速无状态香港边缘节点（Stateless Hong Kon
 
 ### 2. 使用 Docker Compose 启动（推荐）
 
-在香港 VPS 安装 Docker 后：
+在香港 VPS 安装 Docker 后，将私有仓库中的 `compose.yaml` 与 `.env.example` 部署到 `/opt/adtyai-edge`：
 
 ```bash
 mkdir -p /opt/adtyai-edge && cd /opt/adtyai-edge
-curl -fsSLO https://raw.githubusercontent.com/adtyai1995/adtyai-edge/main/compose.yaml
-curl -fsSLO https://raw.githubusercontent.com/adtyai1995/adtyai-edge/main/.env.example
 cp .env.example .env && chmod 600 .env
 ```
 
-编辑 `.env`，填写核心配置（生产环境强烈建议同时固定 `EDGE_IMAGE` 到不可变 `sha-<7位提交哈希>` 或版本标签）：
+编辑 `.env`，填写核心配置（生产环境强制固定 `EDGE_IMAGE` 到不可变 `sha-<7位提交哈希>`，严禁使用 `:latest`）：
 
 ```env
-ORIGIN_MANIFEST_URL=https://origin.example.com/api/adty/internal/edge/manifest
+ORIGIN_HOST=origin.adtyaicf.top
+ORIGIN_MANIFEST_URL=https://origin.adtyaicf.top/api/adty/internal/edge/manifest
 ORIGIN_CONNECT_IP=<你的源站真实公网IP>
 EDGE_TOKEN=<与源站 ADTY_EDGE_TOKEN 一致的32字节随机串>
+MAINLAND_HOST=cn.adtyaicf.top
 EDGE_IMAGE=ghcr.io/adtyai1995/adtyai-edge:sha-<7位提交哈希>
 ```
 
@@ -56,13 +56,24 @@ docker run -d \
   --name adtyai-edge \
   --restart always \
   --network host \
+  --read-only \
   --stop-timeout 30 \
   --pids-limit 256 \
   --security-opt no-new-privileges:true \
+  --cap-drop ALL \
+  --cap-add NET_BIND_SERVICE \
+  --cap-add CHOWN \
+  --cap-add SETUID \
+  --cap-add SETGID \
+  --tmpfs /run:rw,noexec,nosuid,size=32m,mode=0755 \
+  --tmpfs /run/adty-edge:rw,noexec,nosuid,size=64m,mode=0755 \
+  --tmpfs /tmp:rw,noexec,nosuid,size=64m,mode=1777 \
+  -v adtyai-edge-cache:/var/cache/nginx \
   --log-opt max-size=20m --log-opt max-file=3 \
-  -e ORIGIN_MANIFEST_URL="https://origin.example.com/api/adty/internal/edge/manifest" \
+  -e ORIGIN_MANIFEST_URL="https://origin.adtyaicf.top/api/adty/internal/edge/manifest" \
   -e ORIGIN_CONNECT_IP="<源站真实公网IP>" \
   -e EDGE_TOKEN="<与源站 ADTY_EDGE_TOKEN 一致>" \
+  -e MAINLAND_HOST="cn.adtyaicf.top" \
   ghcr.io/adtyai1995/adtyai-edge:sha-<7位提交哈希>
 ```
 
@@ -70,7 +81,7 @@ docker run -d \
 
 打开源站后台「分站管理 → 域名设置 → 中国大陆首页加速」：
 
-- 将新香港 VPS 公网 IPv4 填入「边缘节点 IPv4 地址（每行一个）」，保存（自动同步 Cloudflare `cn.example.net` 灰云 A 记录）。
+- 将新香港 VPS 公网 IPv4 填入「边缘节点 IPv4 地址（每行一个）」，保存（自动同步 Cloudflare `cn.adtyaicf.top` 灰云 A 记录；回落目标默认 `edge.adtyaicf.top`、平台根域默认 `adtyai-fz.top`、主站默认 `www.adtyai.com`）。
 - 点击「立即探活」确认源站到该节点的 HTTPS 探活返回健康。
 
 ### 4. 可选：宿主机开启 BBR 与 UFW 防火墙
@@ -95,10 +106,14 @@ sudo sysctl --system
 
 | 变量 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `ORIGIN_MANIFEST_URL` | 是 | - | 源站内部边缘清单接口地址（HTTPS） |
-| `ORIGIN_CONNECT_IP` | 强烈建议 | 空 | 源站真实公网 IP（IPv4 或 IPv6），用于直连源站 443 绕过 Cloudflare |
+| `ORIGIN_MANIFEST_URL` | 是 | - | 源站内部边缘清单接口地址（HTTPS，默认回源域 `origin.adtyaicf.top`） |
+| `ORIGIN_CONNECT_IP` | 是 | - | 源站真实全局公网 IP（IPv4 或 IPv6），直连源站 443 绕过 Cloudflare；空值、域名或非公网地址直接拒绝启动 |
 | `EDGE_TOKEN` | 是 | - | 鉴权令牌，须与源站环境变量 `ADTY_EDGE_TOKEN` 一致 |
-| `EDGE_IMAGE` | 否 | `ghcr.io/adtyai1995/adtyai-edge:main` | Docker Compose 使用的镜像标签（生产建议固定 `sha-xxxxxxx` 或 `vX.Y.Z`） |
+| `EDGE_IMAGE` | 是（Compose） | - | 强制锁定不可变镜像标签 `ghcr.io/adtyai1995/adtyai-edge:sha-<7位提交哈希>`（禁用 `:latest`） |
+| `MAINLAND_HOST` | 否 | - | 中国大陆加速入口域名（如 `cn.adtyaicf.top`），用于 `passthrough_cf` 防环校验 |
+| `EDGE_NODE_IPS` | 否 | - | 逗号分隔的本机/边缘节点公网 IP 列表，用于 `passthrough_cf` 防环校验 |
+| `EDGE_RO_DIR` | 否 | `/etc/nginx/adty-edge-ro` | 镜像内置只读资产目录（静态包含文件与 Origin CA 证书包） |
+| `EDGE_CONF_DIR` | 否 | `/run/adty-edge` | 运行时动态配置与证书同步目录（由 `tmpfs` 承接） |
 | `SYNC_INTERVAL` | 否 | `60` | 轮询源站清单间隔（秒） |
 | `ENABLE_IPV6` | 否 | `auto` | `auto` 自动探测宿主机 IPv6；设为 `0` 强制仅监听 IPv4 |
 | `CERT_RETENTION_DAYS` | 否 | `7` | 已下线证书在容器内的保留天数 |

@@ -11,6 +11,6 @@ proxy_set_header X-Forwarded-Proto https;
 proxy_ssl_server_name on;
 proxy_ssl_name $adty_origin_sni;
 proxy_ssl_verify on;
-proxy_ssl_trusted_certificate /etc/nginx/adty-edge/origin-ca-bundle.pem;
+proxy_ssl_trusted_certificate /etc/nginx/adty-edge-ro/origin-ca-bundle.pem;
 proxy_ssl_verify_depth 3;
 proxy_hide_header Alt-Svc;

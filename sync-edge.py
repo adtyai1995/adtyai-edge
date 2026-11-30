@@ -16,6 +16,7 @@ import contextlib
 import errno
 import hashlib
 import http.client
+import ipaddress
 import json
 import math
 import os
@@ -45,13 +46,20 @@ HOSTNAME_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
 RFC2606_RESERVED_TLDS = frozenset({"invalid", "example", "test", "localhost"})
-IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
 DEFAULT_API_SUBDOMAIN_LABEL_RE = re.compile(r"^api-s[0-9]+(?:-[0-9]+)?$")
 EDGE_PROBE_SUBDOMAIN_LABEL = "adty-edge-probe"
+DEFAULT_RO_DIR = "/etc/nginx/adty-edge-ro"
+DEFAULT_CONF_DIR = "/run/adty-edge"
 MANAGED_TOP_FILES = ("stream-map.conf", "http80-hosts.conf", "origin-upstream.conf")
 
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 NGINX_CMD_TIMEOUT_SECONDS = 15
+
+IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+
+
+def _warn(message: str) -> None:
+    print(f"adty-edge-sync: WARNING: {message}", file=sys.stderr)
 
 
 class SyncError(RuntimeError):
@@ -81,6 +89,7 @@ class EdgeConfig:
     edge_token: str
     conf_dir: pathlib.Path
     origin_connect_ip: str = ""
+    ro_dir: pathlib.Path = pathlib.Path(DEFAULT_RO_DIR)
     origin_ca_file: str = ""
     nginx_bin: str = "nginx"
     nginx_conf: pathlib.Path = pathlib.Path("/etc/nginx/nginx.conf")
@@ -89,27 +98,48 @@ class EdgeConfig:
     min_drop_ratio: float = 0.5
     allow_mass_drop: bool = False
     http_timeout: int = 20
+    mainland_host: str = ""
+    edge_node_ips: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.min_drop_ratio) or not (0.0 < self.min_drop_ratio <= 1.0):
             raise SyncError(
                 f"MIN_DROP_RATIO must be in (0, 1], got {self.min_drop_ratio!r}"
             )
+        self.origin_connect_ip = validate_connect_host(self.origin_connect_ip)
+        self.mainland_host = self.mainland_host.strip().lower().rstrip(".")
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "EdgeConfig":
         src = os.environ if env is None else env
         manifest_url = src.get("ORIGIN_MANIFEST_URL", "").strip()
         edge_token = src.get("EDGE_TOKEN", "").strip()
+        origin_connect_ip = src.get("ORIGIN_CONNECT_IP", "").strip()
         if not manifest_url:
             raise SyncError("ORIGIN_MANIFEST_URL is required")
         if not edge_token:
             raise SyncError("EDGE_TOKEN is required")
+        if not origin_connect_ip:
+            raise SyncError(
+                "ORIGIN_CONNECT_IP is required and must be a global public IPv4/IPv6 address"
+            )
+        raw_edge_ips = (src.get("EDGE_NODE_IPS") or src.get("EDGE_NODE_IP") or "").strip()
+        env_edge_ips = tuple(
+            tok for tok in re.split(r"[\s,;]+", raw_edge_ips) if tok
+        )
+        mainland_host = (
+            src.get("MAINLAND_HOST") or src.get("DOMAIN_MAINLAND_TARGET") or ""
+        ).strip()
         return cls(
             manifest_url=manifest_url,
             edge_token=edge_token,
-            conf_dir=pathlib.Path(src.get("EDGE_CONF_DIR", "/etc/nginx/adty-edge").strip()),
-            origin_connect_ip=src.get("ORIGIN_CONNECT_IP", "").strip(),
+            conf_dir=pathlib.Path(
+                src.get("EDGE_CONF_DIR", DEFAULT_CONF_DIR).strip() or DEFAULT_CONF_DIR
+            ),
+            ro_dir=pathlib.Path(
+                src.get("EDGE_RO_DIR", DEFAULT_RO_DIR).strip() or DEFAULT_RO_DIR
+            ),
+            origin_connect_ip=origin_connect_ip,
             origin_ca_file=src.get("ORIGIN_CA_FILE", "").strip(),
             nginx_bin=src.get("NGINX_BIN", "nginx").strip() or "nginx",
             nginx_conf=pathlib.Path(
@@ -121,6 +151,8 @@ class EdgeConfig:
             min_drop_ratio=_parse_env_float(src, "MIN_DROP_RATIO", "0.5"),
             allow_mass_drop=src.get("ALLOW_MASS_DROP", "").strip() in {"1", "true", "yes"},
             http_timeout=_parse_env_int(src, "HTTP_TIMEOUT", "20", minimum=5),
+            mainland_host=mainland_host,
+            edge_node_ips=env_edge_ips,
         )
 
 
@@ -130,6 +162,77 @@ def _is_reserved_placeholder_host(host: str) -> bool:
         return False
     tld = normalized.rsplit(".", 1)[-1]
     return tld in RFC2606_RESERVED_TLDS
+
+
+def _canonical_ip(ip: IPAddress) -> IPAddress:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    return ip
+
+
+def _is_public_global_ip(ip: IPAddress) -> bool:
+    target = _canonical_ip(ip)
+    return (
+        target.is_global
+        and not target.is_private
+        and not target.is_loopback
+        and not target.is_link_local
+        and not target.is_multicast
+        and not target.is_reserved
+        and not target.is_unspecified
+    )
+
+
+def _parse_ip_literal(raw: str) -> IPAddress | None:
+    value = raw.strip()
+    if not value:
+        return None
+    if value.startswith("[") and value.endswith("]"):
+        inner = value[1:-1]
+        try:
+            parsed = ipaddress.ip_address(inner)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, ipaddress.IPv6Address) else None
+    try:
+        return ipaddress.ip_address(value)
+    except ValueError:
+        return None
+
+
+def _parse_ip_collection(raw: Any) -> set[IPAddress]:
+    tokens: list[str] = []
+    if raw is None:
+        return set()
+    if isinstance(raw, str):
+        tokens.extend(tok for tok in re.split(r"[\s,;]+", raw.strip()) if tok)
+    elif isinstance(raw, (list, tuple, set)):
+        for entry in raw:
+            if isinstance(entry, str):
+                tokens.extend(tok for tok in re.split(r"[\s,;]+", entry.strip()) if tok)
+    result: set[IPAddress] = set()
+    for tok in tokens:
+        ip = _parse_ip_literal(tok)
+        if ip is not None:
+            result.add(_canonical_ip(ip))
+    return result
+
+
+def _resolve_host_ips(host: str) -> set[IPAddress]:
+    resolved: set[IPAddress] = set()
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return resolved
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        addr = str(sockaddr[0]).split("%", 1)[0]
+        ip = _parse_ip_literal(addr)
+        if ip is not None:
+            resolved.add(_canonical_ip(ip))
+    return resolved
 
 
 def validate_hostname(raw: str) -> str:
@@ -144,19 +247,71 @@ def validate_hostname(raw: str) -> str:
 def validate_connect_host(raw: str) -> str:
     value = raw.strip()
     if not value:
-        return ""
-    if IPV4_RE.match(value):
-        try:
-            socket.inet_aton(value)
-            return value
-        except OSError as exc:
-            raise SyncError(f"Invalid ORIGIN_CONNECT_IP: {value!r}") from exc
-    try:
-        bare_v6 = value.strip("[]")
-        socket.inet_pton(socket.AF_INET6, bare_v6)
-        return f"[{bare_v6}]"
-    except OSError:
-        return validate_hostname(value)
+        raise SyncError(
+            "ORIGIN_CONNECT_IP is required and must be a global public IPv4/IPv6 address"
+        )
+    ip = _parse_ip_literal(value)
+    if ip is None:
+        raise SyncError(
+            f"ORIGIN_CONNECT_IP must be a single valid IPv4/IPv6 literal (hostnames are forbidden): {raw!r}"
+        )
+    if not _is_public_global_ip(ip):
+        raise SyncError(
+            f"ORIGIN_CONNECT_IP must be a global public IP address (rejected non-public IP): {raw!r}"
+        )
+    if isinstance(ip, ipaddress.IPv6Address):
+        return f"[{ip.compressed}]"
+    return ip.compressed
+
+
+def _validate_passthrough_target(
+    raw_target: str,
+    *,
+    mainland_targets: set[str],
+    edge_node_ips: set[IPAddress],
+    origin_ip: IPAddress | None,
+    source_host: str = "",
+) -> tuple[str | None, str | None]:
+    raw = raw_target.strip()
+    if not raw:
+        return None, "empty passthrough target"
+
+    ip = _parse_ip_literal(raw)
+    if ip is not None:
+        if not _is_public_global_ip(ip):
+            return None, f"passthrough target {raw!r} is not a global public IP address"
+        canon = _canonical_ip(ip)
+        if canon in edge_node_ips:
+            return None, f"passthrough target {raw!r} matches edge_node_ips (loop rejected)"
+        if origin_ip is not None and canon == origin_ip:
+            return None, f"passthrough target {raw!r} matches origin_connect_ip (rejected)"
+        formatted = f"[{ip.compressed}]" if isinstance(ip, ipaddress.IPv6Address) else ip.compressed
+        return formatted, None
+
+    host = validate_hostname(raw)
+    if host in mainland_targets:
+        return None, f"passthrough target {host!r} equals mainland_target (loop rejected)"
+    if source_host and host == source_host:
+        return None, f"passthrough target {host!r} equals domain hostname itself (self-loop rejected)"
+    if edge_node_ips:
+        resolved = _resolve_host_ips(host)
+        for rip in resolved:
+            if rip in edge_node_ips:
+                return (
+                    None,
+                    f"passthrough target {host!r} resolves to edge node IP {rip.compressed} (loop rejected)",
+                )
+            if not _is_public_global_ip(rip):
+                return (
+                    None,
+                    f"passthrough target {host!r} resolves to non-public IP {rip.compressed} (rejected)",
+                )
+            if origin_ip is not None and rip == origin_ip:
+                return (
+                    None,
+                    f"passthrough target {host!r} resolves to origin_connect_ip {rip.compressed} (rejected)",
+                )
+    return host, None
 
 
 def escape_nginx_regex(text: str) -> str:
@@ -239,22 +394,14 @@ def fetch_manifest(cfg: EdgeConfig, etag: str = "") -> tuple[int, str, dict[str,
         ssl_ctx.load_verify_locations(cafile=cfg.origin_ca_file)
     ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
 
-    connect_host = validate_connect_host(cfg.origin_connect_ip) if cfg.origin_connect_ip else ""
-    if connect_host:
-        conn: http.client.HTTPSConnection = DirectHTTPSConnection(
-            host=parsed.hostname,
-            port=port,
-            connect_host=connect_host,
-            timeout=cfg.http_timeout,
-            context=ssl_ctx,
-        )
-    else:
-        conn = http.client.HTTPSConnection(
-            host=parsed.hostname,
-            port=port,
-            timeout=cfg.http_timeout,
-            context=ssl_ctx,
-        )
+    connect_host = validate_connect_host(cfg.origin_connect_ip)
+    conn: http.client.HTTPSConnection = DirectHTTPSConnection(
+        host=parsed.hostname,
+        port=port,
+        connect_host=connect_host,
+        timeout=cfg.http_timeout,
+        context=ssl_ctx,
+    )
 
     headers = {
         "Host": parsed.netloc,
@@ -401,7 +548,7 @@ def _render_site_server_block(
     slug: str,
     origin_sni: str,
     allow_partner_docs: bool,
-    conf_dir: pathlib.Path,
+    ro_dir: pathlib.Path,
 ) -> str:
     allow_partner_flag = 1 if allow_partner_docs else 0
     return (
@@ -417,7 +564,7 @@ def _render_site_server_block(
         "    ssl_session_tickets off;\n"
         f'    set $adty_origin_sni "{origin_sni}";\n'
         f"    set $adty_allow_partner_docs {allow_partner_flag};\n"
-        f"    include {conf_dir / 'origin-proxy.conf'};\n"
+        f"    include {ro_dir.as_posix()}/origin-proxy.conf;\n"
         "}\n"
     )
 
@@ -430,8 +577,37 @@ def render_configs(
     """Validate manifest and return (relative_conf_files, cert_files, active_domain_count)."""
     edge_enabled = bool(manifest.get("edge_mainland_enabled", False))
     fallback_origin = validate_hostname(str(manifest.get("fallback_origin") or ""))
-    cf_target = validate_hostname(str(manifest.get("cloudflare_cname_target") or fallback_origin))
-    origin_upstream_host = validate_connect_host(cfg.origin_connect_ip) or fallback_origin
+    origin_upstream_host = validate_connect_host(cfg.origin_connect_ip)
+    origin_ip_parsed = _parse_ip_literal(origin_upstream_host)
+    origin_ip = _canonical_ip(origin_ip_parsed) if origin_ip_parsed is not None else None
+
+    mainland_targets: set[str] = set()
+    for raw_mt in (
+        manifest.get("mainland_target"),
+        manifest.get("domain_mainland_target"),
+        cfg.mainland_host,
+    ):
+        if isinstance(raw_mt, str):
+            norm_mt = raw_mt.strip().lower().rstrip(".")
+            if norm_mt:
+                mainland_targets.add(norm_mt)
+
+    edge_node_ips: set[IPAddress] = set()
+    edge_node_ips.update(_parse_ip_collection(manifest.get("edge_node_ips")))
+    edge_node_ips.update(_parse_ip_collection(manifest.get("edge_node_ip")))
+    edge_node_ips.update(_parse_ip_collection(cfg.edge_node_ips))
+
+    raw_cf_target = str(manifest.get("cloudflare_cname_target") or "").strip() or fallback_origin
+    default_cf_target, default_cf_reject_reason = _validate_passthrough_target(
+        raw_cf_target,
+        mainland_targets=mainland_targets,
+        edge_node_ips=edge_node_ips,
+        origin_ip=origin_ip,
+    )
+    if default_cf_reject_reason is not None:
+        _warn(
+            f"Rejecting default passthrough_cf upstream {raw_cf_target!r}: {default_cf_reject_reason}"
+        )
 
     platform_roots = list(
         dict.fromkeys(
@@ -472,6 +648,12 @@ def render_configs(
         if action == "terminate" and (not cert_pem or not key_pem):
             action = "passthrough_cf"
 
+        raw_passthrough_target = (
+            str(item.get("passthrough_target") or "").strip()
+            or str(item.get("cloudflare_cname_target") or "").strip()
+            or str(item.get("upstream") or "").strip()
+        )
+
         raw_is_main = item.get("is_main_site")
         if raw_is_main is not None:
             if not isinstance(raw_is_main, bool):
@@ -491,11 +673,11 @@ def render_configs(
                 "allow_partner_docs": allow_partner_docs,
                 "cert_pem": cert_pem + "\n" if cert_pem else "",
                 "key_pem": key_pem + "\n" if key_pem else "",
+                "passthrough_target": raw_passthrough_target,
             }
         )
 
     subdomains_by_root: dict[str, list[str]] = {root: [] for root in platform_roots}
-    active_platform_subdomain_count = 0
     if use_subdomain_allowlist:
         for sub in platform_subdomains:
             if sub in seen_custom or is_rejected_host(sub, rejected_set, platform_roots_set):
@@ -503,16 +685,11 @@ def render_configs(
             first_label, _, parent_root = sub.partition(".")
             if first_label and parent_root in subdomains_by_root:
                 subdomains_by_root[parent_root].append(sub)
-                active_platform_subdomain_count += 1
 
     cert_files: dict[str, tuple[str, str]] = {}
     site_configs: dict[str, str] = {}
-    stream_lines = [
-        "# Generated by sync-edge.py. Do not edit manually.",
-        "map $ssl_preread_server_name $adty_cf_passthrough_target {",
-        f"    default {cf_target}:443;",
-        "}",
-        "",
+    passthrough_target_overrides: list[tuple[str, str]] = []
+    backend_lines: list[str] = [
         "map $ssl_preread_server_name $adty_edge_backend {",
         "    default 127.0.0.1:8444;",
     ]
@@ -522,21 +699,25 @@ def render_configs(
         "    default 0;",
     ]
 
+    rendered_platform_subdomain_count = 0
+    rendered_custom_count = 0
+
     if edge_enabled:
         # Emit explicit manifest rejected_hosts rules before any allow rules.
         for exact in rejected_exact:
-            stream_lines.append(f"    {exact} 127.0.0.1:8444;")
+            backend_lines.append(f"    {exact} 127.0.0.1:8444;")
             http80_lines.append(f"    {exact} 0;")
 
         for root in platform_roots:
             escaped_root = escape_nginx_regex(root)
             # Explicitly reject api-sN.<root> and collision-suffixed api-sN-M.<root> even if pointed here.
-            stream_lines.append(f"    ~*^api-s[0-9]+(-[0-9]+)?\\.{escaped_root}$ 127.0.0.1:8444;")
+            backend_lines.append(f"    ~*^api-s[0-9]+(-[0-9]+)?\\.{escaped_root}$ 127.0.0.1:8444;")
             http80_lines.append(f"    ~*^api-s[0-9]+(-[0-9]+)?\\.{escaped_root}$ 0;")
 
             if use_subdomain_allowlist:
                 allowed_subs = subdomains_by_root.get(root, [])
                 if root in wildcard_by_root:
+                    rendered_platform_subdomain_count += len(allowed_subs)
                     emit_subs = list(allowed_subs)
                     # Always allow the health-probe host to terminate TLS on 8443 when the
                     # wildcard cert is ready (unless explicitly rejected or owned by custom_domains),
@@ -558,7 +739,7 @@ def render_configs(
                             wildcard_by_root[root]["key_pem"],
                         )
                         for sub in emit_subs:
-                            stream_lines.append(f"    {sub} 127.0.0.1:8443;")
+                            backend_lines.append(f"    {sub} 127.0.0.1:8443;")
                             http80_lines.append(f"    {sub} 1;")
                         site_configs[f"sites/{slug}.conf"] = _render_site_server_block(
                             comment=f"Allowlisted platform website block for *.{root}",
@@ -567,12 +748,22 @@ def render_configs(
                             slug=slug,
                             origin_sni=fallback_origin,
                             allow_partner_docs=False,
-                            conf_dir=cfg.conf_dir,
+                            ro_dir=cfg.ro_dir,
                         )
                 else:
                     for sub in allowed_subs:
-                        stream_lines.append(f"    {sub} 127.0.0.1:8445;")
+                        if default_cf_target is None or default_cf_target == sub:
+                            reason = (
+                                default_cf_reject_reason
+                                or f"passthrough target {default_cf_target!r} equals domain hostname itself (self-loop rejected)"
+                            )
+                            _warn(
+                                f"Skipping passthrough_cf entry for {sub!r} (upstream {raw_cf_target!r}): {reason}"
+                            )
+                            continue
+                        backend_lines.append(f"    {sub} 127.0.0.1:8445;")
                         http80_lines.append(f"    {sub} 1;")
+                        rendered_platform_subdomain_count += 1
             else:
                 if root in wildcard_by_root:
                     slug = f"wildcard_{safe_file_slug(root)}"
@@ -580,7 +771,7 @@ def render_configs(
                         wildcard_by_root[root]["cert_pem"],
                         wildcard_by_root[root]["key_pem"],
                     )
-                    stream_lines.append(f"    ~*^[a-z0-9-]+\\.{escaped_root}$ 127.0.0.1:8443;")
+                    backend_lines.append(f"    ~*^[a-z0-9-]+\\.{escaped_root}$ 127.0.0.1:8443;")
                     http80_lines.append(f"    ~*^[a-z0-9-]+\\.{escaped_root}$ 1;")
                     site_configs[f"sites/{slug}.conf"] = _render_site_server_block(
                         comment=f"Wildcard platform website block for *.{root}",
@@ -589,19 +780,24 @@ def render_configs(
                         slug=slug,
                         origin_sni=fallback_origin,
                         allow_partner_docs=False,
-                        conf_dir=cfg.conf_dir,
+                        ro_dir=cfg.ro_dir,
                     )
                 else:
-                    stream_lines.append(f"    ~*^[a-z0-9-]+\\.{escaped_root}$ 127.0.0.1:8445;")
-                    http80_lines.append(f"    ~*^[a-z0-9-]+\\.{escaped_root}$ 1;")
+                    if default_cf_target is None:
+                        _warn(
+                            f"Skipping wildcard passthrough_cf entry for '*.{root}' (upstream {raw_cf_target!r}): {default_cf_reject_reason}"
+                        )
+                    else:
+                        backend_lines.append(f"    ~*^[a-z0-9-]+\\.{escaped_root}$ 127.0.0.1:8445;")
+                        http80_lines.append(f"    ~*^[a-z0-9-]+\\.{escaped_root}$ 1;")
 
         for dom in custom_domains:
             host = dom["hostname"]
-            http80_lines.append(f"    {host} 1;")
             if dom["action"] == "terminate":
                 slug = f"custom_{safe_file_slug(host)}"
                 cert_files[slug] = (dom["cert_pem"], dom["key_pem"])
-                stream_lines.append(f"    {host} 127.0.0.1:8443;")
+                backend_lines.append(f"    {host} 127.0.0.1:8443;")
+                http80_lines.append(f"    {host} 1;")
                 site_configs[f"sites/{slug}.conf"] = _render_site_server_block(
                     comment=f"Website block for {host}",
                     server_name=host,
@@ -609,13 +805,60 @@ def render_configs(
                     slug=slug,
                     origin_sni=dom["origin_sni"],
                     allow_partner_docs=dom["allow_partner_docs"],
-                    conf_dir=cfg.conf_dir,
+                    ro_dir=cfg.ro_dir,
                 )
+                rendered_custom_count += 1
             else:
-                stream_lines.append(f"    {host} 127.0.0.1:8445;")
+                raw_item_target = dom["passthrough_target"]
+                if raw_item_target:
+                    item_target, item_reject_reason = _validate_passthrough_target(
+                        raw_item_target,
+                        mainland_targets=mainland_targets,
+                        edge_node_ips=edge_node_ips,
+                        origin_ip=origin_ip,
+                        source_host=host,
+                    )
+                    effective_raw = raw_item_target
+                else:
+                    effective_raw = raw_cf_target
+                    if default_cf_target is None:
+                        item_target, item_reject_reason = None, default_cf_reject_reason
+                    elif default_cf_target == host:
+                        item_target = None
+                        item_reject_reason = (
+                            f"passthrough target {default_cf_target!r} equals domain hostname itself (self-loop rejected)"
+                        )
+                    else:
+                        item_target, item_reject_reason = default_cf_target, None
 
-    stream_lines.append("}")
+                if item_target is None:
+                    _warn(
+                        f"Skipping passthrough_cf entry for {host!r} (upstream {effective_raw!r}): {item_reject_reason}"
+                    )
+                    continue
+
+                if raw_item_target and item_target != default_cf_target:
+                    passthrough_target_overrides.append((host, f"{item_target}:443"))
+                backend_lines.append(f"    {host} 127.0.0.1:8445;")
+                http80_lines.append(f"    {host} 1;")
+                rendered_custom_count += 1
+
+    backend_lines.append("}")
     http80_lines.append("}")
+
+    default_passthrough_directive = (
+        f"{default_cf_target}:443" if default_cf_target is not None else "127.0.0.1:8444"
+    )
+    stream_lines = [
+        "# Generated by sync-edge.py. Do not edit manually.",
+        "map $ssl_preread_server_name $adty_cf_passthrough_target {",
+        f"    default {default_passthrough_directive};",
+    ]
+    for override_host, override_target in passthrough_target_overrides:
+        stream_lines.append(f"    {override_host} {override_target};")
+    stream_lines.append("}")
+    stream_lines.append("")
+    stream_lines.extend(backend_lines)
 
     upstream_conf = (
         "# Generated by sync-edge.py. Do not edit manually.\n"
@@ -634,15 +877,15 @@ def render_configs(
     if not edge_enabled:
         active_count = 0
     elif use_subdomain_allowlist:
-        active_count = active_platform_subdomain_count + len(custom_domains)
+        active_count = rendered_platform_subdomain_count + rendered_custom_count
     else:
-        active_count = len(wildcard_by_root) + len(custom_domains)
+        active_count = len(wildcard_by_root) + rendered_custom_count
     return files, cert_files, active_count
 
 
 def _atomic_write_text(path: pathlib.Path, content: str, mode: int) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name[:48]}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(content)
@@ -716,7 +959,7 @@ def _copy_cert_file(src: str | os.PathLike[str], dst: str | os.PathLike[str]) ->
 
 def _copy_file_atomic(src: pathlib.Path, dst: pathlib.Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=dst.parent, prefix=f".{dst.name}.", suffix=".restore")
+    fd, tmp_name = tempfile.mkstemp(dir=dst.parent, prefix=f".{dst.name[:48]}.", suffix=".restore")
     try:
         with os.fdopen(fd, "wb") as out_fh, src.open("rb") as in_fh:
             shutil.copyfileobj(in_fh, out_fh)
@@ -866,7 +1109,7 @@ def _prepare_validation_nginx_conf(
         return f"{conf_dir_posix}/{rel}"
 
     prefixes = sorted(
-        {str(cfg.conf_dir), conf_dir_posix, "/etc/nginx/adty-edge"},
+        {str(cfg.conf_dir), conf_dir_posix, DEFAULT_CONF_DIR},
         key=len,
         reverse=True,
     )

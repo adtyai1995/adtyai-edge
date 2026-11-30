@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CONF_DIR="${EDGE_CONF_DIR:-/etc/nginx/adty-edge}"
+CONF_DIR="${EDGE_CONF_DIR:-/run/adty-edge}"
 SYNC_INTERVAL="${SYNC_INTERVAL:-60}"
 ENABLE_IPV6="${ENABLE_IPV6:-auto}"
 
@@ -91,9 +91,68 @@ if [ -z "${EDGE_TOKEN:-}" ]; then
     echo "adty-edge: ERROR: EDGE_TOKEN is required" >&2
     exit 1
 fi
+if [ -z "${ORIGIN_CONNECT_IP:-}" ]; then
+    echo "adty-edge: ERROR: ORIGIN_CONNECT_IP is required and must be a global public IPv4/IPv6 address" >&2
+    exit 1
+fi
 
-mkdir -p "${CONF_DIR}/sites" "${CONF_DIR}/certs" /var/cache/nginx/adty-static /var/cache/nginx/adty-assets
-chown -R nginx:nginx /var/cache/nginx/adty-static /var/cache/nginx/adty-assets
+BOOTSTRAP_UPSTREAM="$(python3 - "${ORIGIN_CONNECT_IP}" <<'PY'
+import ipaddress
+import sys
+
+raw = sys.argv[1].strip()
+if not raw:
+    raise SystemExit("ORIGIN_CONNECT_IP is empty")
+if raw.startswith("[") and raw.endswith("]"):
+    inner = raw[1:-1]
+    try:
+        ip = ipaddress.ip_address(inner)
+    except ValueError as exc:
+        raise SystemExit(f"invalid bracketed IPv6 address: {raw!r}") from exc
+    if not isinstance(ip, ipaddress.IPv6Address):
+        raise SystemExit(f"brackets are only valid for IPv6 addresses: {raw!r}")
+else:
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError as exc:
+        raise SystemExit(f"invalid IP literal (hostnames are forbidden): {raw!r}") from exc
+
+target = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None else ip
+is_public = (
+    target.is_global
+    and not target.is_private
+    and not target.is_loopback
+    and not target.is_link_local
+    and not target.is_multicast
+    and not target.is_reserved
+    and not target.is_unspecified
+)
+if not is_public:
+    raise SystemExit(f"non-public IP address rejected: {raw!r}")
+
+print(f"[{ip.compressed}]" if isinstance(ip, ipaddress.IPv6Address) else ip.compressed)
+PY
+)" || {
+    echo "adty-edge: ERROR: ORIGIN_CONNECT_IP must be a valid global public IPv4/IPv6 address (got '${ORIGIN_CONNECT_IP}')" >&2
+    exit 1
+}
+
+mkdir -p "${CONF_DIR}/sites" "${CONF_DIR}/certs" \
+    /var/cache/nginx/adty-static \
+    /var/cache/nginx/adty-assets \
+    /var/cache/nginx/client_temp \
+    /var/cache/nginx/proxy_temp \
+    /var/cache/nginx/fastcgi_temp \
+    /var/cache/nginx/uwsgi_temp \
+    /var/cache/nginx/scgi_temp
+chown nginx:nginx \
+    /var/cache/nginx/adty-static \
+    /var/cache/nginx/adty-assets \
+    /var/cache/nginx/client_temp \
+    /var/cache/nginx/proxy_temp \
+    /var/cache/nginx/fastcgi_temp \
+    /var/cache/nginx/uwsgi_temp \
+    /var/cache/nginx/scgi_temp
 
 # Detect IPv6 availability safely (many budget VPS hosts disable IPv6 at kernel level).
 USE_IPV6=0
@@ -142,16 +201,6 @@ EOF
 fi
 
 if [ ! -f "${CONF_DIR}/origin-upstream.conf" ]; then
-    BOOTSTRAP_UPSTREAM="${ORIGIN_CONNECT_IP:-127.0.0.1}"
-    BOOTSTRAP_UPSTREAM="${BOOTSTRAP_UPSTREAM//[[:space:]]/}"
-    if [ -z "${BOOTSTRAP_UPSTREAM}" ]; then
-        BOOTSTRAP_UPSTREAM="127.0.0.1"
-    fi
-    BOOTSTRAP_UPSTREAM="${BOOTSTRAP_UPSTREAM#[}"
-    BOOTSTRAP_UPSTREAM="${BOOTSTRAP_UPSTREAM%]}"
-    if [[ "${BOOTSTRAP_UPSTREAM}" == *:* ]]; then
-        BOOTSTRAP_UPSTREAM="[${BOOTSTRAP_UPSTREAM}]"
-    fi
     cat > "${CONF_DIR}/origin-upstream.conf" <<EOF
 # Bootstrap placeholder until first manifest sync succeeds.
 upstream adty_origin {

@@ -1,7 +1,8 @@
 FROM nginx:1.28-bookworm
 
-ENV EDGE_CONF_DIR=/etc/nginx/adty-edge \
-    ORIGIN_CA_FILE=/etc/nginx/adty-edge/origin-ca-bundle.pem \
+ENV EDGE_RO_DIR=/etc/nginx/adty-edge-ro \
+    EDGE_CONF_DIR=/run/adty-edge \
+    ORIGIN_CA_FILE=/etc/nginx/adty-edge-ro/origin-ca-bundle.pem \
     NGINX_BIN=nginx \
     NGINX_CONF=/etc/nginx/nginx.conf \
     NGINX_RELOAD_CMD="nginx -s reload" \
@@ -15,41 +16,56 @@ RUN set -eux; \
     apt-get install -y --no-install-recommends python3 ca-certificates openssl; \
     rm -rf /var/lib/apt/lists/*; \
     mkdir -p /opt/adtyai-edge \
-             /etc/nginx/adty-edge \
+             /etc/nginx/adty-edge-ro \
+             /run/adty-edge \
              /var/cache/nginx/adty-static \
-             /var/cache/nginx/adty-assets; \
-    chown -R nginx:nginx /var/cache/nginx/adty-static /var/cache/nginx/adty-assets
+             /var/cache/nginx/adty-assets \
+             /var/cache/nginx/client_temp \
+             /var/cache/nginx/proxy_temp \
+             /var/cache/nginx/fastcgi_temp \
+             /var/cache/nginx/uwsgi_temp \
+             /var/cache/nginx/scgi_temp; \
+    chown root:root /var/cache/nginx; \
+    chmod 0755 /var/cache/nginx; \
+    chown -R nginx:nginx \
+             /var/cache/nginx/adty-static \
+             /var/cache/nginx/adty-assets \
+             /var/cache/nginx/client_temp \
+             /var/cache/nginx/proxy_temp \
+             /var/cache/nginx/fastcgi_temp \
+             /var/cache/nginx/uwsgi_temp \
+             /var/cache/nginx/scgi_temp
 
-COPY certs/cloudflare-origin-ca-rsa.pem /etc/nginx/adty-edge/cloudflare-origin-ca-rsa.pem
-COPY certs/cloudflare-origin-ca-ecc.pem /etc/nginx/adty-edge/cloudflare-origin-ca-ecc.pem
+COPY certs/cloudflare-origin-ca-rsa.pem /etc/nginx/adty-edge-ro/cloudflare-origin-ca-rsa.pem
+COPY certs/cloudflare-origin-ca-ecc.pem /etc/nginx/adty-edge-ro/cloudflare-origin-ca-ecc.pem
 COPY nginx.conf /etc/nginx/nginx.conf
-COPY origin-proxy-common.inc /etc/nginx/adty-edge/origin-proxy-common.inc
-COPY origin-proxy.conf /etc/nginx/adty-edge/origin-proxy.conf
+COPY origin-proxy-common.inc /etc/nginx/adty-edge-ro/origin-proxy-common.inc
+COPY origin-proxy.conf /etc/nginx/adty-edge-ro/origin-proxy.conf
 COPY sync-edge.py /opt/adtyai-edge/sync-edge.py
 COPY entrypoint.sh /opt/adtyai-edge/entrypoint.sh
 
 RUN set -eux; \
     sed -i 's/\r$//' \
-        /etc/nginx/adty-edge/cloudflare-origin-ca-rsa.pem \
-        /etc/nginx/adty-edge/cloudflare-origin-ca-ecc.pem \
+        /etc/nginx/adty-edge-ro/cloudflare-origin-ca-rsa.pem \
+        /etc/nginx/adty-edge-ro/cloudflare-origin-ca-ecc.pem \
         /etc/nginx/nginx.conf \
-        /etc/nginx/adty-edge/origin-proxy-common.inc \
-        /etc/nginx/adty-edge/origin-proxy.conf \
+        /etc/nginx/adty-edge-ro/origin-proxy-common.inc \
+        /etc/nginx/adty-edge-ro/origin-proxy.conf \
         /opt/adtyai-edge/sync-edge.py \
         /opt/adtyai-edge/entrypoint.sh; \
-    grep -q "BEGIN CERTIFICATE" /etc/nginx/adty-edge/cloudflare-origin-ca-rsa.pem; \
-    grep -q "BEGIN CERTIFICATE" /etc/nginx/adty-edge/cloudflare-origin-ca-ecc.pem; \
+    grep -q "BEGIN CERTIFICATE" /etc/nginx/adty-edge-ro/cloudflare-origin-ca-rsa.pem; \
+    grep -q "BEGIN CERTIFICATE" /etc/nginx/adty-edge-ro/cloudflare-origin-ca-ecc.pem; \
     cat /etc/ssl/certs/ca-certificates.crt \
-        /etc/nginx/adty-edge/cloudflare-origin-ca-rsa.pem \
-        /etc/nginx/adty-edge/cloudflare-origin-ca-ecc.pem \
-        > /etc/nginx/adty-edge/origin-ca-bundle.pem; \
+        /etc/nginx/adty-edge-ro/cloudflare-origin-ca-rsa.pem \
+        /etc/nginx/adty-edge-ro/cloudflare-origin-ca-ecc.pem \
+        > /etc/nginx/adty-edge-ro/origin-ca-bundle.pem; \
     chmod 0644 \
-        /etc/nginx/adty-edge/cloudflare-origin-ca-rsa.pem \
-        /etc/nginx/adty-edge/cloudflare-origin-ca-ecc.pem \
-        /etc/nginx/adty-edge/origin-ca-bundle.pem \
+        /etc/nginx/adty-edge-ro/cloudflare-origin-ca-rsa.pem \
+        /etc/nginx/adty-edge-ro/cloudflare-origin-ca-ecc.pem \
+        /etc/nginx/adty-edge-ro/origin-ca-bundle.pem \
         /etc/nginx/nginx.conf \
-        /etc/nginx/adty-edge/origin-proxy-common.inc \
-        /etc/nginx/adty-edge/origin-proxy.conf; \
+        /etc/nginx/adty-edge-ro/origin-proxy-common.inc \
+        /etc/nginx/adty-edge-ro/origin-proxy.conf; \
     chmod 0755 /opt/adtyai-edge/sync-edge.py /opt/adtyai-edge/entrypoint.sh
 
 EXPOSE 80 443
