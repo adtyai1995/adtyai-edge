@@ -1,4 +1,4 @@
-FROM nginx:1.28-bookworm
+FROM nginx:1.28-bookworm@sha256:552e7481ca93ffccd046aa658dbbed22caefbc09c66fa7cd247cbb90b8a5c609
 
 ENV EDGE_RO_DIR=/etc/nginx/adty-edge-ro \
     EDGE_CONF_DIR=/run/adty-edge \
@@ -14,6 +14,7 @@ ENV EDGE_RO_DIR=/etc/nginx/adty-edge-ro \
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends python3 ca-certificates openssl; \
+    apt-get purge -y --auto-remove curl; \
     rm -rf /var/lib/apt/lists/*; \
     mkdir -p /opt/adtyai-edge \
              /etc/nginx/adty-edge-ro \
@@ -42,6 +43,7 @@ COPY certs/cloudflare-origin-ca-ecc.pem /etc/nginx/adty-edge-ro/cloudflare-origi
 COPY nginx.conf /etc/nginx/nginx.conf
 COPY origin-proxy-common.inc /etc/nginx/adty-edge-ro/origin-proxy-common.inc
 COPY origin-proxy.conf /etc/nginx/adty-edge-ro/origin-proxy.conf
+COPY origin-proxy-redirect-only.conf /etc/nginx/adty-edge-ro/origin-proxy-redirect-only.conf
 COPY sync-edge.py /opt/adtyai-edge/sync-edge.py
 COPY entrypoint.sh /opt/adtyai-edge/entrypoint.sh
 COPY LICENSE /licenses/LICENSE
@@ -53,6 +55,7 @@ RUN set -eux; \
         /etc/nginx/nginx.conf \
         /etc/nginx/adty-edge-ro/origin-proxy-common.inc \
         /etc/nginx/adty-edge-ro/origin-proxy.conf \
+        /etc/nginx/adty-edge-ro/origin-proxy-redirect-only.conf \
         /opt/adtyai-edge/sync-edge.py \
         /opt/adtyai-edge/entrypoint.sh \
         /licenses/LICENSE; \
@@ -69,6 +72,7 @@ RUN set -eux; \
         /etc/nginx/nginx.conf \
         /etc/nginx/adty-edge-ro/origin-proxy-common.inc \
         /etc/nginx/adty-edge-ro/origin-proxy.conf \
+        /etc/nginx/adty-edge-ro/origin-proxy-redirect-only.conf \
         /licenses/LICENSE; \
     chmod 0755 /opt/adtyai-edge/sync-edge.py /opt/adtyai-edge/entrypoint.sh
 

@@ -1010,6 +1010,16 @@ class SyncEdgeTests(unittest.TestCase):
         self.assertIn("map_hash_bucket_size 512;", stream_block)
         self.assertIn("map_hash_max_size 16384;", stream_block)
         self.assertIn("proxy_timeout 300s;", stream_block)
+        # GAP-P0-02: :8445 CF passthrough server must also enable ssl_preread so $adty_cf_passthrough_target works per-domain.
+        pass_server_match = re.search(
+            r"server\s*\{[^{}]*listen 127\.0\.0\.1:8445 proxy_protocol;(.*?)\}",
+            stream_block,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(pass_server_match)
+        assert pass_server_match
+        self.assertIn("ssl_preread on;", pass_server_match.group(1))
+        self.assertIn("proxy_protocol off;", pass_server_match.group(1))
         self.assertIn("map_hash_bucket_size 512;", http_block)
         self.assertIn("map_hash_max_size 16384;", http_block)
         self.assertIn("server_names_hash_bucket_size 512;", http_block)
@@ -1143,12 +1153,12 @@ class SyncEdgeTests(unittest.TestCase):
         # while keeping zero legacy certbot remnants across all repository files.
         env_example = (repo_root / ".env.example").read_text(encoding="utf-8")
         for expected_env in (
-            "ORIGIN_HOST=origin.adtyaicf.top",
             "ORIGIN_MANIFEST_URL=https://origin.adtyaicf.top/api/adty/internal/edge/manifest",
             "MAINLAND_HOST=cn.adtyaicf.top",
             "EDGE_IMAGE=ghcr.io/adtyai1995/adtyai-edge:sha-0000000",
         ):
             self.assertIn(expected_env, env_example)
+        self.assertNotIn("ORIGIN_HOST=", env_example)
         self.assertRegex(env_example, r"(?m)^ORIGIN_CONNECT_IP=\s*$")
         self.assertRegex(env_example, r"(?m)^EDGE_TOKEN=\s*$")
         self.assertNotIn("origin.example.com", env_example)
@@ -1166,9 +1176,20 @@ class SyncEdgeTests(unittest.TestCase):
             "/licenses/LICENSE",
         ):
             self.assertIn(expected_readme, readme)
+        self.assertNotIn("ORIGIN_HOST=", readme)
         self.assertNotIn("origin.example.com", readme)
         self.assertNotIn("cn.example.net", readme)
         self.assertNotRegex(readme, r"limit_(?:req|conn)")
+
+        # TOOL-02: Every relative Markdown link in README.md must point to an existing repo file.
+        for link_target in re.findall(r"\[[^\]]+\]\(([^)]+)\)", readme):
+            target = link_target.strip().split("#", 1)[0]
+            if not target or target.startswith(("http://", "https://", "mailto:")):
+                continue
+            self.assertTrue(
+                (repo_root / target).exists(),
+                f"Broken relative link in README.md: {link_target!r}",
+            )
 
         for filename in (
             ".env.example",
@@ -1177,6 +1198,7 @@ class SyncEdgeTests(unittest.TestCase):
             "Dockerfile",
             "nginx.conf",
             "origin-proxy.conf",
+            "origin-proxy-redirect-only.conf",
             "origin-proxy-common.inc",
             "entrypoint.sh",
             "sync-edge.py",
@@ -1185,16 +1207,18 @@ class SyncEdgeTests(unittest.TestCase):
             for legacy_certbot in ("/etc/letsencrypt", "APEX_REDIRECT_HOST", "http80-extra"):
                 self.assertNotIn(legacy_certbot, content, f"{filename} still contains {legacy_certbot}")
 
-        # F-P2-01, F-P2-04 & R1-A-43: Dockerfile separates RO assets from runtime dir, has no certbot/curl,
+        # F-P2-01, F-P2-04, TOOL-08 & R1-A-43: Dockerfile pins base image by @sha256 digest,
+        # separates RO assets from runtime dir, purges base curl, never installs certbot,
         # and HEALTHCHECK hits 127.0.0.1:8080/healthz.
         dockerfile = (repo_root / "Dockerfile").read_text(encoding="utf-8")
-        self.assertIn("FROM nginx:1.28-bookworm", dockerfile)
+        self.assertRegex(dockerfile, r"(?m)^FROM nginx:1\.28-bookworm@sha256:[0-9a-f]{64}$")
         self.assertIn("EDGE_RO_DIR=/etc/nginx/adty-edge-ro", dockerfile)
         self.assertIn("EDGE_CONF_DIR=/run/adty-edge", dockerfile)
         self.assertIn("ORIGIN_CA_FILE=/etc/nginx/adty-edge-ro/origin-ca-bundle.pem", dockerfile)
+        self.assertIn("COPY origin-proxy-redirect-only.conf /etc/nginx/adty-edge-ro/origin-proxy-redirect-only.conf", dockerfile)
         self.assertIn("COPY LICENSE /licenses/LICENSE", dockerfile)
+        self.assertIn("apt-get purge -y --auto-remove curl;", dockerfile)
         self.assertNotIn("/etc/nginx/adty-edge/", dockerfile)
-        self.assertNotIn("curl", dockerfile)
         self.assertNotIn("certbot", dockerfile)
         self.assertNotIn("adty-acme", dockerfile)
         hc_match = re.search(r"HEALTHCHECK[^\n]*\\\n\s*CMD\s+(\[[^\n]+\])", dockerfile)
@@ -1275,7 +1299,10 @@ class SyncEdgeTests(unittest.TestCase):
         top_section = workflow.split("jobs:", 1)[0]
         self.assertNotIn("packages: write", top_section)
         self.assertIn("concurrency:", top_section)
-        self.assertIn("group: ghcr-${{ github.workflow }}-${{ github.ref }}", top_section)
+        self.assertIn(
+            "group: ghcr-${{ github.workflow }}-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && github.sha || github.ref }}",
+            top_section,
+        )
         self.assertIn(
             "cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}",
             top_section,
@@ -1283,12 +1310,18 @@ class SyncEdgeTests(unittest.TestCase):
         test_section = workflow.split("  test:", 1)[1].split("  publish:", 1)[0]
         self.assertNotIn("packages: write", test_section)
         self.assertIn("timeout-minutes: 15", test_section)
-        publish_section = workflow.split("  publish:", 1)[1]
+        publish_section = workflow.split("  publish:", 1)[1].split("  promote-main:", 1)[0]
         self.assertIn("packages: write", publish_section)
         self.assertIn("timeout-minutes: 30", publish_section)
         self.assertIn("latest=false", publish_section)
         self.assertIn("type=sha,prefix=sha-,format=short,enable={{is_default_branch}}", publish_section)
+        self.assertNotIn("value=main", publish_section)
         self.assertNotIn("value=latest", publish_section)
+        promote_section = workflow.split("  promote-main:", 1)[1]
+        self.assertIn("packages: write", promote_section)
+        self.assertIn("ghcr-promote-main-${{ github.repository }}", promote_section)
+        self.assertIn('gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha', promote_section)
+        self.assertIn('docker buildx imagetools create --tag "${image}:main" "${image}@${IMAGE_DIGEST}"', promote_section)
 
     def test_ghcr_workflow_smoke_script_valid_bash_and_python(self) -> None:
         workflow_path = MODULE_PATH.parent / ".github" / "workflows" / "ghcr.yml"
@@ -1919,6 +1952,85 @@ class SyncEdgeTests(unittest.TestCase):
             self.assertEqual(count_dns, 2)
             self.assertNotIn("pending.brand.com 127.0.0.1:8445;", files_dns["stream-map.conf"])
             self.assertIn("www.adtyai.com 127.0.0.1:8443;", files_dns["stream-map.conf"])
+
+            # 6) GAP-P1-19: Even when edge_node_ips is empty, hostnames resolving to non-public or origin IPs are rejected.
+            for bad_resolved_ip, expected_msg in (
+                ("127.0.0.1", "non-public IP"),
+                ("10.0.0.8", "non-public IP"),
+                ("169.254.169.254", "non-public IP"),
+                ("104.18.0.1", "origin_connect_ip"),
+            ):
+                stderr_buf = io.StringIO()
+                with mock.patch.object(
+                    sync_edge,
+                    "_resolve_host_ips",
+                    return_value={ipaddress.ip_address(bad_resolved_ip)},
+                ), contextlib.redirect_stderr(stderr_buf):
+                    files_empty_ips, _, count_empty_ips = sync_edge.render_configs(
+                        base_manifest(),
+                        cfg,
+                        root / "certs",
+                    )
+                self.assertIn(expected_msg, stderr_buf.getvalue(), msg=bad_resolved_ip)
+                self.assertEqual(count_empty_ips, 2, msg=bad_resolved_ip)
+                self.assertNotIn("pending.brand.com 127.0.0.1:8445;", files_empty_ips["stream-map.conf"])
+
+    def test_redirect_only_domains_disable_edge_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cfg = self._make_cfg(root)
+            valid_cert = "-----BEGIN CERTIFICATE-----\nVALID\n-----END CERTIFICATE-----"
+            valid_key = "-----BEGIN EC PRIVATE KEY-----\nVALIDKEY\n-----END EC PRIVATE KEY-----"
+            manifest = {
+                "version": "v-redirect-only",
+                "edge_mainland_enabled": True,
+                "main_site_host": "www.adtyai.com",
+                "platform_root_domains": ["adtyai-fz.top"],
+                "platform_subdomains_enforced": True,
+                "platform_subdomains": ["active.adtyai-fz.top", "closed.adtyai-fz.top"],
+                "redirect_only_platform_subdomains": ["closed.adtyai-fz.top"],
+                "fallback_origin": "origin.adtyaicf.top",
+                "cloudflare_cname_target": "edge.adtyaicf.top",
+                "wildcard_certs": [
+                    {
+                        "root_domain": "adtyai-fz.top",
+                        "cert_pem": valid_cert,
+                        "key_pem": valid_key,
+                    }
+                ],
+                "custom_domains": [
+                    {
+                        "hostname": "closed-custom.brand.com",
+                        "action": "terminate",
+                        "mode": "redirect_only",
+                        "cert_pem": valid_cert,
+                        "key_pem": valid_key,
+                    },
+                    {
+                        "hostname": "serve-custom.brand.com",
+                        "action": "terminate",
+                        "mode": "serve",
+                        "cert_pem": valid_cert,
+                        "key_pem": valid_key,
+                    },
+                ],
+            }
+            files, _, count = sync_edge.render_configs(manifest, cfg, root / "certs")
+            self.assertEqual(count, 4)
+            # Active platform subdomain uses cached origin-proxy.conf; closed platform subdomain uses uncached redirect-only conf.
+            self.assertIn("active.adtyai-fz.top", files["sites/wildcard_adtyai-fz.top.conf"])
+            self.assertNotIn("closed.adtyai-fz.top", files["sites/wildcard_adtyai-fz.top.conf"])
+            self.assertIn("origin-proxy.conf;", files["sites/wildcard_adtyai-fz.top.conf"])
+            self.assertIn("closed.adtyai-fz.top", files["sites/wildcard_redirect_adtyai-fz.top.conf"])
+            self.assertIn("origin-proxy-redirect-only.conf;", files["sites/wildcard_redirect_adtyai-fz.top.conf"])
+            # Custom redirect_only domain uses origin-proxy-redirect-only.conf; serve domain uses origin-proxy.conf.
+            self.assertIn("origin-proxy-redirect-only.conf;", files["sites/custom_closed-custom.brand.com.conf"])
+            self.assertIn("origin-proxy.conf;", files["sites/custom_serve-custom.brand.com.conf"])
+            # Static redirect-only template explicitly turns off proxy_cache and keeps 421 + internal path guards.
+            redirect_tpl = (MODULE_PATH.parent / "origin-proxy-redirect-only.conf").read_text(encoding="utf-8")
+            self.assertIn("return 421;", redirect_tpl)
+            self.assertIn("location ^~ /api/adty/internal/", redirect_tpl)
+            self.assertIn("proxy_cache off;", redirect_tpl)
 
 
 if __name__ == "__main__":

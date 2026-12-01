@@ -293,24 +293,23 @@ def _validate_passthrough_target(
         return None, f"passthrough target {host!r} equals mainland_target (loop rejected)"
     if source_host and host == source_host:
         return None, f"passthrough target {host!r} equals domain hostname itself (self-loop rejected)"
-    if edge_node_ips:
-        resolved = _resolve_host_ips(host)
-        for rip in resolved:
-            if rip in edge_node_ips:
-                return (
-                    None,
-                    f"passthrough target {host!r} resolves to edge node IP {rip.compressed} (loop rejected)",
-                )
-            if not _is_public_global_ip(rip):
-                return (
-                    None,
-                    f"passthrough target {host!r} resolves to non-public IP {rip.compressed} (rejected)",
-                )
-            if origin_ip is not None and rip == origin_ip:
-                return (
-                    None,
-                    f"passthrough target {host!r} resolves to origin_connect_ip {rip.compressed} (rejected)",
-                )
+    resolved = _resolve_host_ips(host)
+    for rip in resolved:
+        if edge_node_ips and rip in edge_node_ips:
+            return (
+                None,
+                f"passthrough target {host!r} resolves to edge node IP {rip.compressed} (loop rejected)",
+            )
+        if not _is_public_global_ip(rip):
+            return (
+                None,
+                f"passthrough target {host!r} resolves to non-public IP {rip.compressed} (rejected)",
+            )
+        if origin_ip is not None and rip == origin_ip:
+            return (
+                None,
+                f"passthrough target {host!r} resolves to origin_connect_ip {rip.compressed} (rejected)",
+            )
     return host, None
 
 
@@ -549,7 +548,24 @@ def _render_site_server_block(
     origin_sni: str,
     allow_partner_docs: bool,
     ro_dir: pathlib.Path,
+    redirect_only: bool = False,
 ) -> str:
+    if redirect_only:
+        return (
+            f"# {comment}\n"
+            "server {\n"
+            "    listen 127.0.0.1:8443 ssl proxy_protocol;\n"
+            f"    server_name {server_name};\n"
+            f"    ssl_certificate     {certs_dir / (slug + '.pem')};\n"
+            f"    ssl_certificate_key {certs_dir / (slug + '.key')};\n"
+            "    ssl_protocols       TLSv1.2 TLSv1.3;\n"
+            "    ssl_session_cache   shared:ADTY_SSL:16m;\n"
+            "    ssl_session_timeout 1d;\n"
+            "    ssl_session_tickets off;\n"
+            f'    set $adty_origin_sni "{origin_sni}";\n'
+            f"    include {ro_dir.as_posix()}/origin-proxy-redirect-only.conf;\n"
+            "}\n"
+        )
     allow_partner_flag = 1 if allow_partner_docs else 0
     return (
         f"# {comment}\n"
@@ -620,6 +636,10 @@ def render_configs(
     rejected_exact = parse_rejected_hosts(manifest.get("rejected_hosts"))
     rejected_set = set(rejected_exact)
     platform_subdomains = _parse_platform_subdomains(manifest.get("platform_subdomains"))
+    redirect_only_platform_subdomains = _parse_platform_subdomains(
+        manifest.get("redirect_only_platform_subdomains")
+    )
+    redirect_only_platform_set = set(redirect_only_platform_subdomains)
     use_subdomain_allowlist = _use_subdomain_allowlist(manifest, platform_subdomains)
     main_site_host = _extract_main_site_host(manifest)
 
@@ -641,6 +661,9 @@ def render_configs(
         action = str(item.get("action") or "passthrough_cf").strip()
         if action not in {"terminate", "passthrough_cf"}:
             raise SyncError(f"Invalid custom domain action {action!r} for {host}")
+        mode = str(item.get("mode") or "serve").strip()
+        if mode not in {"serve", "redirect_only"}:
+            raise SyncError(f"Invalid custom domain mode {mode!r} for {host}")
         cert_pem = str(item.get("cert_pem") or "").strip()
         key_pem = str(item.get("key_pem") or "").strip()
         raw_origin_sni = str(item.get("origin_sni") or "").strip()
@@ -669,6 +692,7 @@ def render_configs(
             {
                 "hostname": host,
                 "action": action,
+                "mode": mode,
                 "origin_sni": origin_sni,
                 "allow_partner_docs": allow_partner_docs,
                 "cert_pem": cert_pem + "\n" if cert_pem else "",
@@ -678,13 +702,25 @@ def render_configs(
         )
 
     subdomains_by_root: dict[str, list[str]] = {root: [] for root in platform_roots}
+    redirect_subdomains_by_root: dict[str, list[str]] = {root: [] for root in platform_roots}
     if use_subdomain_allowlist:
-        for sub in platform_subdomains:
+        all_platform_subs = sorted(set(platform_subdomains) | redirect_only_platform_set)
+        for sub in all_platform_subs:
             if sub in seen_custom or is_rejected_host(sub, rejected_set, platform_roots_set):
                 continue
             first_label, _, parent_root = sub.partition(".")
             if first_label and parent_root in subdomains_by_root:
-                subdomains_by_root[parent_root].append(sub)
+                if sub in redirect_only_platform_set:
+                    redirect_subdomains_by_root[parent_root].append(sub)
+                else:
+                    subdomains_by_root[parent_root].append(sub)
+    else:
+        for sub in redirect_only_platform_subdomains:
+            if sub in seen_custom or is_rejected_host(sub, rejected_set, platform_roots_set):
+                continue
+            first_label, _, parent_root = sub.partition(".")
+            if first_label and parent_root in redirect_subdomains_by_root:
+                redirect_subdomains_by_root[parent_root].append(sub)
 
     cert_files: dict[str, tuple[str, str]] = {}
     site_configs: dict[str, str] = {}
@@ -716,8 +752,9 @@ def render_configs(
 
             if use_subdomain_allowlist:
                 allowed_subs = subdomains_by_root.get(root, [])
+                redirect_subs = redirect_subdomains_by_root.get(root, [])
                 if root in wildcard_by_root:
-                    rendered_platform_subdomain_count += len(allowed_subs)
+                    rendered_platform_subdomain_count += len(allowed_subs) + len(redirect_subs)
                     emit_subs = list(allowed_subs)
                     # Always allow the health-probe host to terminate TLS on 8443 when the
                     # wildcard cert is ready (unless explicitly rejected or owned by custom_domains),
@@ -726,18 +763,20 @@ def render_configs(
                     if (
                         len(probe_host) <= 253
                         and probe_host not in emit_subs
+                        and probe_host not in redirect_subs
                         and probe_host not in seen_custom
                         and not is_rejected_host(probe_host, rejected_set, platform_roots_set)
                     ):
                         emit_subs.append(probe_host)
                         emit_subs.sort()
 
-                    if emit_subs:
-                        slug = f"wildcard_{safe_file_slug(root)}"
+                    slug = f"wildcard_{safe_file_slug(root)}"
+                    if emit_subs or redirect_subs:
                         cert_files[slug] = (
                             wildcard_by_root[root]["cert_pem"],
                             wildcard_by_root[root]["key_pem"],
                         )
+                    if emit_subs:
                         for sub in emit_subs:
                             backend_lines.append(f"    {sub} 127.0.0.1:8443;")
                             http80_lines.append(f"    {sub} 1;")
@@ -749,9 +788,26 @@ def render_configs(
                             origin_sni=fallback_origin,
                             allow_partner_docs=False,
                             ro_dir=cfg.ro_dir,
+                            redirect_only=False,
+                        )
+                    if redirect_subs:
+                        for sub in redirect_subs:
+                            backend_lines.append(f"    {sub} 127.0.0.1:8443;")
+                            http80_lines.append(f"    {sub} 1;")
+                        site_configs[f"sites/wildcard_redirect_{safe_file_slug(root)}.conf"] = (
+                            _render_site_server_block(
+                                comment=f"Redirect-only platform website block for *.{root}",
+                                server_name=" ".join(redirect_subs),
+                                certs_dir=certs_dir,
+                                slug=slug,
+                                origin_sni=fallback_origin,
+                                allow_partner_docs=False,
+                                ro_dir=cfg.ro_dir,
+                                redirect_only=True,
+                            )
                         )
                 else:
-                    for sub in allowed_subs:
+                    for sub in sorted(set(allowed_subs) | set(redirect_subs)):
                         if default_cf_target is None or default_cf_target == sub:
                             reason = (
                                 default_cf_reject_reason
@@ -765,6 +821,7 @@ def render_configs(
                         http80_lines.append(f"    {sub} 1;")
                         rendered_platform_subdomain_count += 1
             else:
+                redirect_subs = redirect_subdomains_by_root.get(root, [])
                 if root in wildcard_by_root:
                     slug = f"wildcard_{safe_file_slug(root)}"
                     cert_files[slug] = (
@@ -781,7 +838,21 @@ def render_configs(
                         origin_sni=fallback_origin,
                         allow_partner_docs=False,
                         ro_dir=cfg.ro_dir,
+                        redirect_only=False,
                     )
+                    if redirect_subs:
+                        site_configs[f"sites/wildcard_redirect_{safe_file_slug(root)}.conf"] = (
+                            _render_site_server_block(
+                                comment=f"Redirect-only platform website block for *.{root}",
+                                server_name=" ".join(redirect_subs),
+                                certs_dir=certs_dir,
+                                slug=slug,
+                                origin_sni=fallback_origin,
+                                allow_partner_docs=False,
+                                ro_dir=cfg.ro_dir,
+                                redirect_only=True,
+                            )
+                        )
                 else:
                     if default_cf_target is None:
                         _warn(
@@ -806,6 +877,7 @@ def render_configs(
                     origin_sni=dom["origin_sni"],
                     allow_partner_docs=dom["allow_partner_docs"],
                     ro_dir=cfg.ro_dir,
+                    redirect_only=(dom["mode"] == "redirect_only"),
                 )
                 rendered_custom_count += 1
             else:

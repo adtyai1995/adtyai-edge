@@ -9,7 +9,7 @@ ADTY AI 中国大陆首页加速无状态香港边缘节点（Stateless Hong Kon
 - **100% 真无状态与容器安全基线**：不安装 `certbot` 与 `curl`，不保存持久业务数据；镜像内置只读资产（`origin-proxy.conf`、`origin-proxy-common.inc`、双 Origin CA 与 `origin-ca-bundle.pem`）固定位于 `/etc/nginx/adty-edge-ro`（只读），MIT 许可声明随镜像打包于 `/licenses/LICENSE`；运行时配置与证书同步目录独立挂载于 `tmpfs /run/adty-edge`，`/run` 与 `/tmp` 挂载 `tmpfs`，`/var/cache/nginx` 使用非持久普通磁盘缓存卷（可随时清空重建，严禁放 `tmpfs`）；编排默认启用 `read_only: true`、`no-new-privileges:true`、`cap_drop: [ALL]` 与最小 `cap_add: [NET_BIND_SERVICE, CHOWN, SETUID, SETGID]`，生产镜像强制锁定不可变 `sha-<7位>` 标签（仅由默认分支 `main` 签发，不被版本标签覆盖，禁用 `:latest`）。
 - **零信任严格回源与 `ORIGIN_CONNECT_IP` 强校验**：离线打包系统 CA + Cloudflare Origin CA **RSA / ECC 双根证书**组合包（`/etc/nginx/adty-edge-ro/origin-ca-bundle.pem`），同时支持回源校验 Cloudflare Origin CA（RSA/ECC）与 Let's Encrypt 源站证书（`proxy_ssl_verify on`），且不伪造 `CF-IPCountry`。启动脚本与 `sync-edge.py` 强制校验 `ORIGIN_CONNECT_IP` 非空且为单个全局公网 IPv4/IPv6（拒绝域名、私网、回环及保留网段），严禁回退 `127.0.0.1` 或域名解析。
 - **SNI 精准分流、Fail-Closed 白名单与 `passthrough_cf` 防环校验**：
-  - 网站域名（主站可选网站域名 `www.adtyai.com`、平台在营子域白名单 `*.adtyai-fz.top` 与探活主机、已签发边缘证书的自定义网站域名）→ 本机 TLS 终结 + `/static/` 30 天跨站共享缓存 + `/uploads/site-assets/` 与根路径品牌图标 1 天按 `$host` 隔离缓存 + `/docs/assets/` 纯哈希静态资产 7 天按 `$host` 隔离缓存 + 白标重写文档 JS/搜索索引与 `/docs/` HTML（含 `/docs/hashmap.json`）5 分钟按 `$host` 隔离短缓存（缓存键去除任意 query 参数防缓存击穿，屏蔽非主站合伙人文档路径）；动态页面、控制台接口与 WebSocket/SSE 直接回源，边缘层不启用额外请求速率或连接数限制（统一由源站按业务策略治理）。
+  - 网站域名（主站可选网站域名 `www.adtyai.com`、平台在营子域白名单 `*.adtyai-fz.top` 与探活主机、已签发边缘证书的自定义网站域名）→ 本机 TLS 终结 + `/static/` 30 天跨站共享缓存 + `/uploads/site-assets/` 与根路径品牌图标 1 天按 `$host` 隔离缓存 + `/docs/assets/` 纯哈希静态资产 7 天按 `$host` 隔离缓存 + 白标重写文档 JS/搜索索引与 `/docs/` HTML（含 `/docs/hashmap.json`）5 分钟按 `$host` 隔离短缓存（缓存键去除任意 query 参数防缓存击穿，屏蔽非主站合伙人文档路径；已关站 `redirect_only` 域名强制关闭缓存直接回源 302 跳转）；动态页面、控制台接口与 WebSocket/SSE 直接回源，全栈不启用业务请求速率或连接数限流。
   - 证书尚未就绪的网站域名 → HTTP 80 自动 301 跳转 HTTPS，443 原始 TLS 流透传 Cloudflare（默认目标 `edge.adtyaicf.top`）；同步渲染前强制执行防环校验，若上游目标等于 `mainland_target` / `MAINLAND_HOST`（如 `cn.adtyaicf.top`）、命中 `edge_node_ips` / `origin_connect_ip` 或为非全局公网 IP，立即拒绝渲染该条 `passthrough_cf` 并输出明确告警日志，不影响其余合法站点同步。
   - 未知域名、0 分站随机泛域与全部 API 域名（`api-sN.adtyai-fz.top`、`api.adtyai.com` 等）→ `ssl_reject_handshake` 直接拒绝，绝不暴露源站也不代理 AI API。
 - **预检原子热重载与防误删保护**：每分钟通过 `ETag / 304` 增量拉取清单，变更先在临时目录渲染并用 `nginx -t -c` 预检通过后再原子切换并热重载，失败自动回滚到上一份可用配置，并具备大规模域名骤降保护与 `127.0.0.1:8080/healthz` 轻量探活；同时持续拦截 `.invalid` / `.example` / `.test` / `.localhost` 四类 RFC 2606 保留占位域。
@@ -32,7 +32,6 @@ cp .env.example .env && chmod 600 .env
 编辑 `.env`，填写核心配置（生产环境强制固定 `EDGE_IMAGE` 到不可变 `sha-<7位提交哈希>`，严禁使用 `:latest`）：
 
 ```env
-ORIGIN_HOST=origin.adtyaicf.top
 ORIGIN_MANIFEST_URL=https://origin.adtyaicf.top/api/adty/internal/edge/manifest
 ORIGIN_CONNECT_IP=<你的源站真实公网IP>
 EDGE_TOKEN=<与源站 ADTY_EDGE_TOKEN 一致的32字节随机串>
