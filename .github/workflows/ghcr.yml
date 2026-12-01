@@ -100,8 +100,11 @@ jobs:
               raise AssertionError(f"nginx /healthz smoke check failed before deadline: {last_err!r}")
           PY
           nginx -s quit
-          ! command -v curl >/dev/null 2>&1
-          ! command -v certbot >/dev/null 2>&1
+          if command -v curl >/dev/null 2>&1 || command -v certbot >/dev/null 2>&1; then
+            echo "Unexpected forbidden tool (curl/certbot) found in edge image" >&2
+            exit 1
+          fi
+          test -f /licenses/LICENSE
           grep -q "BEGIN CERTIFICATE" /etc/nginx/adty-edge-ro/cloudflare-origin-ca-rsa.pem
           grep -q "BEGIN CERTIFICATE" /etc/nginx/adty-edge-ro/cloudflare-origin-ca-ecc.pem
           grep -q "BEGIN CERTIFICATE" /etc/nginx/adty-edge-ro/origin-ca-bundle.pem
@@ -141,7 +144,7 @@ jobs:
             latest=false
           tags: |
             type=raw,value=main,enable={{is_default_branch}}
-            type=sha,prefix=sha-
+            type=sha,prefix=sha-,format=short,enable={{is_default_branch}}
             type=semver,pattern={{version}}
 
       - name: Build and push multi-arch image

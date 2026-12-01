@@ -18,6 +18,7 @@ RUN set -eux; \
     mkdir -p /opt/adtyai-edge \
              /etc/nginx/adty-edge-ro \
              /run/adty-edge \
+             /licenses \
              /var/cache/nginx/adty-static \
              /var/cache/nginx/adty-assets \
              /var/cache/nginx/client_temp \
@@ -43,6 +44,7 @@ COPY origin-proxy-common.inc /etc/nginx/adty-edge-ro/origin-proxy-common.inc
 COPY origin-proxy.conf /etc/nginx/adty-edge-ro/origin-proxy.conf
 COPY sync-edge.py /opt/adtyai-edge/sync-edge.py
 COPY entrypoint.sh /opt/adtyai-edge/entrypoint.sh
+COPY LICENSE /licenses/LICENSE
 
 RUN set -eux; \
     sed -i 's/\r$//' \
@@ -52,7 +54,8 @@ RUN set -eux; \
         /etc/nginx/adty-edge-ro/origin-proxy-common.inc \
         /etc/nginx/adty-edge-ro/origin-proxy.conf \
         /opt/adtyai-edge/sync-edge.py \
-        /opt/adtyai-edge/entrypoint.sh; \
+        /opt/adtyai-edge/entrypoint.sh \
+        /licenses/LICENSE; \
     grep -q "BEGIN CERTIFICATE" /etc/nginx/adty-edge-ro/cloudflare-origin-ca-rsa.pem; \
     grep -q "BEGIN CERTIFICATE" /etc/nginx/adty-edge-ro/cloudflare-origin-ca-ecc.pem; \
     cat /etc/ssl/certs/ca-certificates.crt \
@@ -65,7 +68,8 @@ RUN set -eux; \
         /etc/nginx/adty-edge-ro/origin-ca-bundle.pem \
         /etc/nginx/nginx.conf \
         /etc/nginx/adty-edge-ro/origin-proxy-common.inc \
-        /etc/nginx/adty-edge-ro/origin-proxy.conf; \
+        /etc/nginx/adty-edge-ro/origin-proxy.conf \
+        /licenses/LICENSE; \
     chmod 0755 /opt/adtyai-edge/sync-edge.py /opt/adtyai-edge/entrypoint.sh
 
 EXPOSE 80 443

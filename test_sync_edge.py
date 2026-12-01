@@ -961,7 +961,7 @@ class SyncEdgeTests(unittest.TestCase):
         )
         self.assertNotIn("''      close;", nginx_conf)
 
-        # Reset-password query redaction (/reset and /user/reset), static rate-limit zone, localhost healthz, no http80-extra.
+        # Reset-password query redaction (/reset and /user/reset), localhost healthz, no http80-extra.
         log_req_match = re.search(
             r"map \$uri \$adty_log_request \{(.*?)\n    \}", nginx_conf, re.DOTALL
         )
@@ -1163,10 +1163,12 @@ class SyncEdgeTests(unittest.TestCase):
             "www.adtyai.com",
             "/etc/nginx/adty-edge-ro",
             "/run/adty-edge",
+            "/licenses/LICENSE",
         ):
             self.assertIn(expected_readme, readme)
         self.assertNotIn("origin.example.com", readme)
         self.assertNotIn("cn.example.net", readme)
+        self.assertNotRegex(readme, r"limit_(?:req|conn)")
 
         for filename in (
             ".env.example",
@@ -1190,6 +1192,7 @@ class SyncEdgeTests(unittest.TestCase):
         self.assertIn("EDGE_RO_DIR=/etc/nginx/adty-edge-ro", dockerfile)
         self.assertIn("EDGE_CONF_DIR=/run/adty-edge", dockerfile)
         self.assertIn("ORIGIN_CA_FILE=/etc/nginx/adty-edge-ro/origin-ca-bundle.pem", dockerfile)
+        self.assertIn("COPY LICENSE /licenses/LICENSE", dockerfile)
         self.assertNotIn("/etc/nginx/adty-edge/", dockerfile)
         self.assertNotIn("curl", dockerfile)
         self.assertNotIn("certbot", dockerfile)
@@ -1260,7 +1263,10 @@ class SyncEdgeTests(unittest.TestCase):
         self.assertIn("/healthz", workflow)
         self.assertIn("LONG_HOST", workflow)
         self.assertIn('test "${#LONG_HOST}" -eq 253', workflow)
-        self.assertIn("! command -v certbot", workflow)
+        self.assertNotIn("! command -v curl", workflow)
+        self.assertNotIn("! command -v certbot", workflow)
+        self.assertIn("if command -v curl >/dev/null 2>&1 || command -v certbot >/dev/null 2>&1; then", workflow)
+        self.assertIn("test -f /licenses/LICENSE", workflow)
         self.assertIn("--read-only", workflow)
         self.assertIn("--cap-drop ALL", workflow)
         self.assertIn("/run/adty-edge/", workflow)
@@ -1281,6 +1287,7 @@ class SyncEdgeTests(unittest.TestCase):
         self.assertIn("packages: write", publish_section)
         self.assertIn("timeout-minutes: 30", publish_section)
         self.assertIn("latest=false", publish_section)
+        self.assertIn("type=sha,prefix=sha-,format=short,enable={{is_default_branch}}", publish_section)
         self.assertNotIn("value=latest", publish_section)
 
     def test_ghcr_workflow_smoke_script_valid_bash_and_python(self) -> None:
