@@ -2032,6 +2032,65 @@ class SyncEdgeTests(unittest.TestCase):
             self.assertIn("location ^~ /api/adty/internal/", redirect_tpl)
             self.assertIn("proxy_cache off;", redirect_tpl)
 
+    def test_disabled_edge_renders_fail_closed_without_fallback_origin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cfg = self._make_cfg(root)
+            manifest = {
+                "version": "v-disabled-empty-fallback",
+                "edge_mainland_enabled": False,
+                "fallback_origin": "",
+                "cloudflare_cname_target": "",
+                "platform_root_domains": [],
+                "wildcard_certs": [],
+                "custom_domains": [],
+            }
+            files, certs, count = sync_edge.render_configs(manifest, cfg, root / "certs")
+            self.assertEqual(count, 0)
+            self.assertEqual(certs, {})
+            self.assertEqual(set(files.keys()), {"stream-map.conf", "http80-hosts.conf", "origin-upstream.conf"})
+            self.assertIn("default 127.0.0.1:8444;", files["stream-map.conf"])
+            self.assertIn("default 0;", files["http80-hosts.conf"])
+
+    def test_wildcard_degraded_roots_allows_controlled_passthrough_drop_only_with_valid_cf_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cfg = self._make_cfg(root)
+            manifest = {
+                "version": "v-degraded-wildcards",
+                "edge_mainland_enabled": True,
+                "platform_root_domains": ["adtyai-fz.top"],
+                "platform_subdomains_enforced": True,
+                "platform_subdomains": ["shop.adtyai-fz.top"],
+                "fallback_origin": "origin.adtyaicf.top",
+                "cloudflare_cname_target": "edge.adtyaicf.top",
+                "wildcard_certs": [],
+                "wildcard_degraded_roots": ["adtyai-fz.top"],
+                "custom_domains": [],
+            }
+            with mock.patch.object(
+                sync_edge,
+                "_resolve_host_ips",
+                return_value={ipaddress.ip_address("104.21.10.1")},
+            ):
+                # Explicit wildcard_degraded_roots + validated passthrough target allows 1 -> 0 degradation.
+                sync_edge.check_mass_drop(cfg, manifest, prev_count=1, active_count=1, prev_wildcard_count=1, active_wildcard_count=0)
+
+            # Without wildcard_degraded_roots, 1 -> 0 drop must still be refused.
+            undeclared = dict(manifest, wildcard_degraded_roots=[])
+            with mock.patch.object(
+                sync_edge,
+                "_resolve_host_ips",
+                return_value={ipaddress.ip_address("104.21.10.1")},
+            ):
+                with self.assertRaisesRegex(sync_edge.SyncError, "Refusing wildcard certificate drop"):
+                    sync_edge.check_mass_drop(cfg, undeclared, prev_count=1, active_count=1, prev_wildcard_count=1, active_wildcard_count=0)
+
+            # With loop-rejected passthrough target, degradation must still be refused.
+            loop_manifest = dict(manifest, cloudflare_cname_target="mainland.adtyai.com", mainland_target="mainland.adtyai.com")
+            with self.assertRaisesRegex(sync_edge.SyncError, "Refusing wildcard certificate drop"):
+                sync_edge.check_mass_drop(cfg, loop_manifest, prev_count=1, active_count=1, prev_wildcard_count=1, active_wildcard_count=0)
+
 
 if __name__ == "__main__":
     unittest.main()
