@@ -2086,6 +2086,48 @@ class SyncEdgeTests(unittest.TestCase):
                 with self.assertRaisesRegex(sync_edge.SyncError, "Refusing wildcard certificate drop"):
                     sync_edge.check_mass_drop(cfg, undeclared, prev_count=1, active_count=1, prev_wildcard_count=1, active_wildcard_count=0)
 
+            # Multi-root platform: root2 never had a wildcard cert, only root1 was previously active
+            # and is now explicitly degraded -> must allow 1 -> 0 degradation instead of deadlocking.
+            multi_root_manifest = dict(
+                manifest,
+                platform_root_domains=["adtyai-fz.top", "adtyai-fz2.top"],
+                wildcard_degraded_roots=["adtyai-fz.top"],
+            )
+            with mock.patch.object(
+                sync_edge,
+                "_resolve_host_ips",
+                return_value={ipaddress.ip_address("104.21.10.1")},
+            ):
+                sync_edge.check_mass_drop(
+                    cfg,
+                    multi_root_manifest,
+                    prev_count=1,
+                    active_count=1,
+                    prev_wildcard_count=1,
+                    active_wildcard_count=0,
+                    prev_wildcard_roots={"adtyai-fz.top"},
+                )
+                # Legacy state without wildcard_roots still allows 1 -> 0 when >= 1 platform root is degraded.
+                sync_edge.check_mass_drop(
+                    cfg,
+                    multi_root_manifest,
+                    prev_count=1,
+                    active_count=1,
+                    prev_wildcard_count=1,
+                    active_wildcard_count=0,
+                )
+                # If BOTH roots were previously active, degrading only root1 must still be refused.
+                with self.assertRaisesRegex(sync_edge.SyncError, "Refusing wildcard certificate drop"):
+                    sync_edge.check_mass_drop(
+                        cfg,
+                        multi_root_manifest,
+                        prev_count=1,
+                        active_count=1,
+                        prev_wildcard_count=2,
+                        active_wildcard_count=0,
+                        prev_wildcard_roots={"adtyai-fz.top", "adtyai-fz2.top"},
+                    )
+
             # With loop-rejected passthrough target, degradation must still be refused.
             loop_manifest = dict(manifest, cloudflare_cname_target="mainland.adtyai.com", mainland_target="mainland.adtyai.com")
             with self.assertRaisesRegex(sync_edge.SyncError, "Refusing wildcard certificate drop"):

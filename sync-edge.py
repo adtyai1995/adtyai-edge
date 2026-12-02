@@ -445,9 +445,9 @@ def fetch_manifest(cfg: EdgeConfig, etag: str = "") -> tuple[int, str, dict[str,
         conn.close()
 
 
-def count_manifest_wildcards(manifest: dict[str, Any]) -> int:
+def collect_manifest_wildcard_roots(manifest: dict[str, Any]) -> list[str]:
     if not bool(manifest.get("edge_mainland_enabled", False)):
-        return 0
+        return []
     platform_roots = {
         validate_hostname(str(r))
         for r in (manifest.get("platform_root_domains") or [])
@@ -460,12 +460,21 @@ def count_manifest_wildcards(manifest: dict[str, Any]) -> int:
         key_pem = str(wc.get("key_pem") or "").strip()
         if cert_pem and key_pem and (not platform_roots or root in platform_roots):
             ready_roots.add(root)
-    return len(ready_roots)
+    return sorted(ready_roots)
 
 
-def _manifest_allows_wildcard_degradation(cfg: EdgeConfig, manifest: dict[str, Any]) -> bool:
-    """Return True only when the manifest explicitly declares every active platform root
-    degraded AND provides a validated anti-loop passthrough_cf fallback target."""
+def count_manifest_wildcards(manifest: dict[str, Any]) -> int:
+    return len(collect_manifest_wildcard_roots(manifest))
+
+
+def _manifest_allows_wildcard_degradation(
+    cfg: EdgeConfig,
+    manifest: dict[str, Any],
+    prev_wildcard_roots: set[str] | None = None,
+    prev_wildcard_count: int = 0,
+) -> bool:
+    """Return True only when the manifest explicitly declares every previously active
+    wildcard root degraded AND provides a validated anti-loop passthrough_cf fallback target."""
     platform_roots = {
         validate_hostname(str(r))
         for r in (manifest.get("platform_root_domains") or [])
@@ -479,8 +488,12 @@ def _manifest_allows_wildcard_degradation(cfg: EdgeConfig, manifest: dict[str, A
         for r in raw_degraded
         if str(r).strip()
     }
-    if not platform_roots.issubset(degraded_roots):
-        return False
+    if prev_wildcard_roots:
+        if not prev_wildcard_roots.issubset(degraded_roots):
+            return False
+    else:
+        if not degraded_roots.issubset(platform_roots) or len(degraded_roots) < max(1, prev_wildcard_count):
+            return False
 
     raw_fallback = str(manifest.get("fallback_origin") or "").strip()
     fallback_origin = validate_hostname(raw_fallback) if raw_fallback else ""
@@ -522,11 +535,17 @@ def check_mass_drop(
     active_count: int,
     prev_wildcard_count: int = 0,
     active_wildcard_count: int = 0,
+    prev_wildcard_roots: set[str] | None = None,
 ) -> None:
     if not bool(manifest.get("edge_mainland_enabled", False)) or cfg.allow_mass_drop:
         return
     if prev_wildcard_count > 0 and active_wildcard_count == 0:
-        if not _manifest_allows_wildcard_degradation(cfg, manifest):
+        if not _manifest_allows_wildcard_degradation(
+            cfg,
+            manifest,
+            prev_wildcard_roots=prev_wildcard_roots,
+            prev_wildcard_count=prev_wildcard_count,
+        ):
             raise SyncError(
                 f"Refusing wildcard certificate drop from {prev_wildcard_count} to 0; "
                 "set ALLOW_MASS_DROP=1 to override"
@@ -1435,6 +1454,16 @@ def run_sync(cfg: EdgeConfig, reload_nginx: bool = True) -> str:
         prev_etag = str(state.get("etag") or "")
         prev_count = int(state.get("domain_count") or 0)
         prev_wildcard_count = int(state.get("wildcard_count") or 0)
+        raw_prev_roots = state.get("wildcard_roots")
+        prev_wildcard_roots: set[str] | None = None
+        if isinstance(raw_prev_roots, list):
+            parsed_prev = {
+                validate_hostname(str(r))
+                for r in raw_prev_roots
+                if str(r).strip()
+            }
+            if parsed_prev:
+                prev_wildcard_roots = parsed_prev
 
         status, etag, manifest = fetch_manifest(cfg, etag=prev_etag)
         if status == 304 or manifest is None:
@@ -1442,7 +1471,8 @@ def run_sync(cfg: EdgeConfig, reload_nginx: bool = True) -> str:
 
         certs_dir = cfg.conf_dir / "certs"
         rendered_files, cert_files, active_count = render_configs(manifest, cfg, certs_dir)
-        active_wildcard_count = count_manifest_wildcards(manifest)
+        active_wildcard_roots = collect_manifest_wildcard_roots(manifest)
+        active_wildcard_count = len(active_wildcard_roots)
         check_mass_drop(
             cfg,
             manifest,
@@ -1450,6 +1480,7 @@ def run_sync(cfg: EdgeConfig, reload_nginx: bool = True) -> str:
             active_count,
             prev_wildcard_count=prev_wildcard_count,
             active_wildcard_count=active_wildcard_count,
+            prev_wildcard_roots=prev_wildcard_roots,
         )
 
         apply_and_reload(cfg, rendered_files, cert_files, reload_nginx=reload_nginx)
@@ -1460,6 +1491,7 @@ def run_sync(cfg: EdgeConfig, reload_nginx: bool = True) -> str:
                 "version": str(manifest.get("version") or ""),
                 "domain_count": active_count,
                 "wildcard_count": active_wildcard_count,
+                "wildcard_roots": active_wildcard_roots,
                 "synced_at": int(time.time()),
             },
         )
