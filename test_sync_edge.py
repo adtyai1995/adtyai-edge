@@ -1055,7 +1055,7 @@ class SyncEdgeTests(unittest.TestCase):
         self.assertNotIn("/etc/nginx/adty-edge/", origin_proxy_common)
         self.assertEqual(
             origin_proxy_conf.count("include /etc/nginx/adty-edge-ro/origin-proxy-common.inc;"),
-            9,
+            10,
         )
         self.assertNotIn("/etc/nginx/adty-edge/", origin_proxy_conf)
 
@@ -2132,6 +2132,19 @@ class SyncEdgeTests(unittest.TestCase):
             loop_manifest = dict(manifest, cloudflare_cname_target="mainland.adtyai.com", mainland_target="mainland.adtyai.com")
             with self.assertRaisesRegex(sync_edge.SyncError, "Refusing wildcard certificate drop"):
                 sync_edge.check_mass_drop(cfg, loop_manifest, prev_count=1, active_count=1, prev_wildcard_count=1, active_wildcard_count=0)
+
+    def test_origin_proxy_blocks_partner_routes_case_insensitively_on_subsites(self) -> None:
+        conf_path = pathlib.Path(__file__).resolve().parent / "origin-proxy.conf"
+        conf = conf_path.read_text(encoding="utf-8")
+        marker = "location ~* ^/(?:partner|api/adty/partner)(?:/|$) {"
+        self.assertIn(marker, conf)
+        idx = conf.index(marker)
+        block = conf[idx : conf.index("}", idx + len(marker)) + 1]
+        self.assertIn("if ($adty_allow_partner_docs = 0)", block)
+        self.assertIn("return 404;", block)
+        # Ensure partner routes are never cross-site cached.
+        after = conf[idx : idx + 400]
+        self.assertIn("proxy_cache off;", after)
 
 
 if __name__ == "__main__":
