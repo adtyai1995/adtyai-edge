@@ -30,6 +30,18 @@ SPEC.loader.exec_module(sync_edge)
 
 
 class SyncEdgeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Fictional upstreams such as edge.example.net do not resolve here.
+        # Production still rejects an empty answer. A test that needs a
+        # specific answer patches _resolve_host_ips for that case.
+        self._resolve_patch = mock.patch.object(
+            sync_edge,
+            "_resolve_host_ips",
+            return_value={ipaddress.ip_address("9.9.9.9")},
+        )
+        self._resolve_patch.start()
+        self.addCleanup(self._resolve_patch.stop)
+
     def _make_cfg(self, root: pathlib.Path, **overrides: object) -> object:
         kwargs: dict[str, object] = {
             "manifest_url": "https://origin.example.net/api/adty/internal/edge/manifest",
