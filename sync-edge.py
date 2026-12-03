@@ -271,6 +271,7 @@ def _validate_passthrough_target(
     edge_node_ips: set[IPAddress],
     origin_ip: IPAddress | None,
     source_host: str = "",
+    unresolved_hosts: set[str] | None = None,
 ) -> tuple[str | None, str | None]:
     raw = raw_target.strip()
     if not raw:
@@ -295,6 +296,8 @@ def _validate_passthrough_target(
         return None, f"passthrough target {host!r} equals domain hostname itself (self-loop rejected)"
     resolved = _resolve_host_ips(host)
     if not resolved:
+        if unresolved_hosts is not None:
+            unresolved_hosts.add(host)
         return None, f"passthrough target {host!r} did not resolve to any address"
     for rip in resolved:
         if edge_node_ips and rip in edge_node_ips:
@@ -663,6 +666,7 @@ def render_configs(
     manifest: dict[str, Any],
     cfg: EdgeConfig,
     certs_dir: pathlib.Path,
+    unresolved_hosts: set[str] | None = None,
 ) -> tuple[dict[str, str], dict[str, tuple[str, str]], int]:
     """Validate manifest and return (relative_conf_files, cert_files, active_domain_count)."""
     edge_enabled = bool(manifest.get("edge_mainland_enabled", False))
@@ -727,6 +731,7 @@ def render_configs(
         mainland_targets=mainland_targets,
         edge_node_ips=edge_node_ips,
         origin_ip=origin_ip,
+        unresolved_hosts=unresolved_hosts,
     )
     if default_cf_reject_reason is not None:
         _warn(
@@ -997,6 +1002,7 @@ def render_configs(
                         edge_node_ips=edge_node_ips,
                         origin_ip=origin_ip,
                         source_host=host,
+                        unresolved_hosts=unresolved_hosts,
                     )
                     effective_raw = raw_item_target
                 else:
@@ -1454,6 +1460,10 @@ def run_sync(cfg: EdgeConfig, reload_nginx: bool = True) -> str:
         state_path = cfg.conf_dir / ".manifest-state.json"
         state = load_state(state_path)
         prev_etag = str(state.get("etag") or "")
+        # Older state files may describe an incomplete render with no DNS record.
+        pending_dns = state.get("unresolved_hosts")
+        if not isinstance(pending_dns, list) or any(_resolve_host_ips(host) for host in pending_dns):
+            prev_etag = ""
         prev_count = int(state.get("domain_count") or 0)
         prev_wildcard_count = int(state.get("wildcard_count") or 0)
         raw_prev_roots = state.get("wildcard_roots")
@@ -1472,7 +1482,8 @@ def run_sync(cfg: EdgeConfig, reload_nginx: bool = True) -> str:
             return "unchanged"
 
         certs_dir = cfg.conf_dir / "certs"
-        rendered_files, cert_files, active_count = render_configs(manifest, cfg, certs_dir)
+        unresolved_hosts: set[str] = set()
+        rendered_files, cert_files, active_count = render_configs(manifest, cfg, certs_dir, unresolved_hosts)
         active_wildcard_roots = collect_manifest_wildcard_roots(manifest)
         active_wildcard_count = len(active_wildcard_roots)
         check_mass_drop(
@@ -1492,6 +1503,7 @@ def run_sync(cfg: EdgeConfig, reload_nginx: bool = True) -> str:
                 "etag": etag or f'"{manifest.get("version", "")}"',
                 "version": str(manifest.get("version") or ""),
                 "domain_count": active_count,
+                "unresolved_hosts": sorted(unresolved_hosts),
                 "wildcard_count": active_wildcard_count,
                 "wildcard_roots": active_wildcard_roots,
                 "synced_at": int(time.time()),

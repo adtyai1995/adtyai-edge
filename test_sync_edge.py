@@ -2003,6 +2003,22 @@ class SyncEdgeTests(unittest.TestCase):
             self.assertEqual(count_unresolved, 2)
             self.assertNotIn("pending.brand.com 127.0.0.1:8445;", files_unresolved["stream-map.conf"])
 
+            # The origin's manifest stays identical across a local DNS outage.
+            def fetch(cfg, etag):
+                return (304, etag, None) if etag else (200, '"stable"', base_manifest())
+
+            with mock.patch.object(sync_edge, "fetch_manifest", side_effect=fetch), \
+                 mock.patch.object(sync_edge, "apply_and_reload") as apply, \
+                 mock.patch.object(sync_edge, "_resolve_host_ips", return_value=set()) as resolve:
+                self.assertEqual(sync_edge.run_sync(cfg), "updated")
+                self.assertNotIn("pending.brand.com 127.0.0.1:8445;", apply.call_args.args[1]["stream-map.conf"])
+                self.assertEqual(sync_edge.run_sync(cfg), "unchanged")
+                resolve.return_value = {ipaddress.ip_address("9.9.9.9")}
+                self.assertEqual(sync_edge.run_sync(cfg), "updated")
+                self.assertIn("pending.brand.com 127.0.0.1:8445;", apply.call_args.args[1]["stream-map.conf"])
+                self.assertEqual(sync_edge.run_sync(cfg), "unchanged")
+                self.assertEqual(apply.call_count, 2)
+
     def test_redirect_only_domains_disable_edge_cache(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
