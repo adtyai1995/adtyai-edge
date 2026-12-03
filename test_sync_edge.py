@@ -1975,6 +1975,22 @@ class SyncEdgeTests(unittest.TestCase):
                 self.assertEqual(count_empty_ips, 2, msg=bad_resolved_ip)
                 self.assertNotIn("pending.brand.com 127.0.0.1:8445;", files_empty_ips["stream-map.conf"])
 
+            # 7) A hostname that resolves to no address is rejected. Do not pin it.
+            stderr_buf = io.StringIO()
+            with mock.patch.object(
+                sync_edge,
+                "_resolve_host_ips",
+                return_value=set(),
+            ), contextlib.redirect_stderr(stderr_buf):
+                files_unresolved, _, count_unresolved = sync_edge.render_configs(
+                    base_manifest(),
+                    cfg,
+                    root / "certs",
+                )
+            self.assertIn("did not resolve", stderr_buf.getvalue())
+            self.assertEqual(count_unresolved, 2)
+            self.assertNotIn("pending.brand.com 127.0.0.1:8445;", files_unresolved["stream-map.conf"])
+
     def test_redirect_only_domains_disable_edge_cache(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

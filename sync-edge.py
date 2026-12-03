@@ -294,6 +294,8 @@ def _validate_passthrough_target(
     if source_host and host == source_host:
         return None, f"passthrough target {host!r} equals domain hostname itself (self-loop rejected)"
     resolved = _resolve_host_ips(host)
+    if not resolved:
+        return None, f"passthrough target {host!r} did not resolve to any address"
     for rip in resolved:
         if edge_node_ips and rip in edge_node_ips:
             return (
