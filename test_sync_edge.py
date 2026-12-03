@@ -646,6 +646,22 @@ class SyncEdgeTests(unittest.TestCase):
             ), mock.patch.object(sync_edge.subprocess, "run", return_value=ok):
                 self.assertEqual(sync_edge.run_sync(cfg), "updated")
 
+    def test_mass_drop_compares_the_full_retained_ratio(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            manifest = {"edge_mainland_enabled": True}
+            cfg = self._make_cfg(root)
+            with self.assertRaisesRegex(sync_edge.SyncError, "mass domain drop"):
+                sync_edge.check_mass_drop(cfg, manifest, prev_count=11, active_count=5)
+            sync_edge.check_mass_drop(cfg, manifest, prev_count=10, active_count=5)
+            sync_edge.check_mass_drop(cfg, manifest, prev_count=11, active_count=6)
+            sync_edge.check_mass_drop(cfg, manifest, prev_count=9, active_count=0)
+
+            custom = self._make_cfg(root, min_drop_ratio=0.55)
+            sync_edge.check_mass_drop(custom, manifest, prev_count=100, active_count=55)
+            with self.assertRaisesRegex(sync_edge.SyncError, "mass domain drop"):
+                sync_edge.check_mass_drop(custom, manifest, prev_count=101, active_count=55)
+
     def test_from_env_validation_wraps_value_errors_and_min_drop_ratio_bounds(self) -> None:
         base = {
             "ORIGIN_MANIFEST_URL": "https://origin.example.net/api/adty/internal/edge/manifest",

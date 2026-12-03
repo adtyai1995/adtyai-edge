@@ -555,7 +555,7 @@ def check_mass_drop(
                 f"Refusing wildcard certificate drop from {prev_wildcard_count} to 0; "
                 "set ALLOW_MASS_DROP=1 to override"
             )
-    if prev_count >= 10 and active_count < int(prev_count * cfg.min_drop_ratio):
+    if prev_count >= 10 and active_count / prev_count < cfg.min_drop_ratio:
         raise SyncError(
             f"Refusing mass domain drop from {prev_count} to {active_count}; "
             "set ALLOW_MASS_DROP=1 to override"
