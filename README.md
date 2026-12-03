@@ -11,7 +11,7 @@ ADTY AI 中国大陆首页加速无状态香港边缘节点（Stateless Hong Kon
 - **SNI 精准分流、Fail-Closed 白名单与 `passthrough_cf` 防环校验**：
   - 网站域名（主站可选网站域名 `www.adtyai.com`、平台在营子域白名单 `*.adtyai-fz.top` 与探活主机、已签发边缘证书的自定义网站域名）→ 本机 TLS 终结 + `/static/` 30 天跨站共享缓存 + `/uploads/site-assets/` 与根路径品牌图标 1 天按 `$host` 隔离缓存 + `/docs/assets/` 纯哈希静态资产 7 天按 `$host` 隔离缓存 + 白标重写文档 JS/搜索索引与 `/docs/` HTML（含 `/docs/hashmap.json`）5 分钟按 `$host` 隔离短缓存（缓存键去除任意 query 参数防缓存击穿；已关站 `redirect_only` 域名强制关闭缓存直接回源 302 跳转）；动态页面、控制台接口与 WebSocket/SSE 直接回源，全栈不启用业务请求速率或连接数限流。
   - 边缘节点终结 TLS 的在营分站网站域名访问合伙人文档、合作页（`/partner`）或公开合作接口（`/api/adty/partner`）时，路径不分大小写，均返回 404。主站的对应请求直接回源，关闭边缘缓存。
-  - 证书尚未就绪的网站域名 → HTTP 80 自动 301 跳转 HTTPS，443 原始 TLS 流透传 Cloudflare（默认目标 `edge.adtyaicf.top`）；同步渲染前强制执行防环校验，若上游目标等于 `mainland_target` / `MAINLAND_HOST`（如 `cn.adtyaicf.top`）、命中 `edge_node_ips` / `origin_connect_ip` 或为非全局公网 IP，立即拒绝渲染该条 `passthrough_cf` 并输出明确告警日志，不影响其余合法站点同步。
+  - 证书尚未就绪的网站域名 → HTTP 80 自动 301 跳转 HTTPS，443 原始 TLS 流透传 Cloudflare（默认目标 `edge.adtyaicf.top`）；同步渲染前强制执行防环校验，若上游目标等于 `mainland_target` / `MAINLAND_HOST`（如 `cn.adtyaicf.top`）、命中 `edge_node_ips` / `origin_connect_ip` 或为非全局公网 IP，立即拒绝渲染该条 `passthrough_cf` 并输出明确告警日志。回落域名解析失败时暂时跳过该路由，DNS 恢复后重新拉取清单并复查目标。
   - 未知域名、0 分站随机泛域与全部 API 域名（`api-sN.adtyai-fz.top`、`api.adtyai.com` 等）→ `ssl_reject_handshake` 直接拒绝，绝不暴露源站也不代理 AI API。
 - **预检原子热重载与防误删保护**：每分钟通过 `ETag / 304` 增量拉取清单，变更先在临时目录渲染并用 `nginx -t -c` 预检通过后再原子切换并热重载，失败自动回滚到上一份可用配置，并具备大规模域名骤降保护与 `127.0.0.1:8080/healthz` 轻量探活；同时持续拦截 `.invalid` / `.example` / `.test` / `.localhost` 四类 RFC 2606 保留占位域。
 
@@ -117,7 +117,8 @@ sudo sysctl --system
 | `SYNC_INTERVAL` | 否 | `60` | 轮询源站清单间隔（秒） |
 | `ENABLE_IPV6` | 否 | `auto` | `auto` 自动探测宿主机 IPv6；设为 `0` 强制仅监听 IPv4 |
 | `CERT_RETENTION_DAYS` | 否 | `7` | 已下线证书在容器内的保留天数 |
-| `ALLOW_MASS_DROP` | 否 | `0` | 设为 `1` 可临时绕过域名数量骤降 50% 保护 |
+| `MIN_DROP_RATIO` | 否 | `0.5` | 大陆加速开启且上次至少有 10 个域名时，按本次有效数除以上次数量计算保留比例，低于阈值拒绝应用；恰好达到阈值可通过数量检查 |
+| `ALLOW_MASS_DROP` | 否 | `0` | 设为 `1` 可临时绕过域名骤降及泛域证书保护 |
 
 ## 换机流程（零停机）
 
