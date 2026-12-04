@@ -1090,6 +1090,15 @@ class SyncEdgeTests(unittest.TestCase):
         # F-P0-02: NO cache key may include $request_uri (prevents ?rand= DoS).
         self.assertNotIn("$request_uri", origin_proxy_conf)
         self.assertIn('proxy_cache_key "$scheme$uri";', origin_proxy_conf)
+        # The host-agnostic /static/ cache never stores an HTML page fallback.
+        static_match = re.search(r"location \^~ /static/ \{(.*?)\n\}", origin_proxy_conf, re.DOTALL)
+        self.assertIsNotNone(static_match)
+        assert static_match
+        self.assertIn("proxy_no_cache $adty_static_not_asset;", static_match.group(1))
+        self.assertRegex(
+            nginx_conf,
+            r"map \$upstream_http_content_type \$adty_static_not_asset \{\s*default\s+0;\s*~\*\^text/html\s+1;\s*\}",
+        )
         self.assertGreaterEqual(origin_proxy_conf.count('proxy_cache_key "$scheme$host$uri";'), 5)
         self.assertNotRegex(nginx_conf + origin_proxy_conf, r"(?m)^\s*limit_(?:req|conn)(?:_zone)?\s")
         self.assertNotIn("proxy_cache_valid 404", origin_proxy_conf)
