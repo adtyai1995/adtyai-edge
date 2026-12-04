@@ -204,7 +204,7 @@ if [ ! -f "${CONF_DIR}/origin-upstream.conf" ]; then
     cat > "${CONF_DIR}/origin-upstream.conf" <<EOF
 # Bootstrap placeholder until first manifest sync succeeds.
 upstream adty_origin {
-    server ${BOOTSTRAP_UPSTREAM}:443 max_conns=200;
+    server ${BOOTSTRAP_UPSTREAM}:443;
     keepalive 32;
 }
 EOF

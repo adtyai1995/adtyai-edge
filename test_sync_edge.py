@@ -137,7 +137,7 @@ class SyncEdgeTests(unittest.TestCase):
             )
 
             upstream_conf = files["origin-upstream.conf"]
-            self.assertIn("server 104.18.0.1:443 max_conns=200;", upstream_conf)
+            self.assertIn("server 104.18.0.1:443;", upstream_conf)
 
     def test_partner_docs_fails_closed_when_is_main_site_and_main_site_host_absent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1101,6 +1101,10 @@ class SyncEdgeTests(unittest.TestCase):
         )
         self.assertGreaterEqual(origin_proxy_conf.count('proxy_cache_key "$scheme$host$uri";'), 5)
         self.assertNotRegex(nginx_conf + origin_proxy_conf, r"(?m)^\s*limit_(?:req|conn)(?:_zone)?\s")
+        # DEC-045: no business concurrency cap at the edge, including max_conns on the origin upstream.
+        for source in ("sync-edge.py", "entrypoint.sh"):
+            self.assertNotIn("max_conns", (repo_root / source).read_text(encoding="utf-8"), source)
+        self.assertNotIn("max_conns", nginx_conf + origin_proxy_conf)
         self.assertNotIn("proxy_cache_valid 404", origin_proxy_conf)
 
         # F-P3-03: case-insensitive partner docs block, and /docs/ omits `^~` so the regex takes precedence.
@@ -1500,7 +1504,7 @@ class SyncEdgeTests(unittest.TestCase):
                 self.assertTrue(started_flag.exists(), "initial sync subprocess did not start")
 
                 upstream = (conf_dir / "origin-upstream.conf").read_text(encoding="utf-8")
-                self.assertIn("server [2606:4700:4700::1111]:443 max_conns=200;", upstream)
+                self.assertIn("server [2606:4700:4700::1111]:443;", upstream)
 
                 proc.send_signal(signal.SIGTERM)
                 stdout, stderr = proc.communicate(timeout=5)
@@ -1589,7 +1593,7 @@ class SyncEdgeTests(unittest.TestCase):
             rendered = {
                 "stream-map.conf": "map $ssl_preread_server_name $adty_edge_backend {\n    default 127.0.0.1:8444;\n    www.example.com 127.0.0.1:8443;\n}\n",
                 "http80-hosts.conf": "map $host $adty_http80_allowed {\n    default 0;\n    www.example.com 1;\n}\n",
-                "origin-upstream.conf": "upstream adty_origin {\n    server 1.2.3.4:443 max_conns=200;\n}\n",
+                "origin-upstream.conf": "upstream adty_origin {\n    server 1.2.3.4:443;\n}\n",
                 "sites/custom_www_example_com.conf": "# live site\n",
             }
             certs = {
