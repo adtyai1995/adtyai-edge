@@ -989,23 +989,30 @@ class SyncEdgeTests(unittest.TestCase):
         )
         self.assertNotIn("''      close;", nginx_conf)
 
-        # Reset-password query redaction (/reset and /user/reset), localhost healthz, no http80-extra.
+        # Access logs never carry a query string, and the payment result token in
+        # the path is masked; localhost healthz; no http80-extra.
         log_req_match = re.search(
             r"map \$uri \$adty_log_request \{(.*?)\n    \}", nginx_conf, re.DOTALL
         )
         self.assertIsNotNone(log_req_match)
         assert log_req_match
         log_req_block = log_req_match.group(1)
-        reset_pat_match = re.search(
-            r'~(\^[^\s]+)\s+"\$request_method \$uri \$server_protocol";', log_req_block
+        self.assertRegex(
+            log_req_block,
+            r'default\s+"\$request_method \$uri \$server_protocol";',
         )
-        self.assertIsNotNone(reset_pat_match)
-        assert reset_pat_match
-        reset_re = re.compile(reset_pat_match.group(1))
-        for reset_path in ("/reset", "/reset/", "/user/reset", "/user/reset/"):
-            self.assertIsNotNone(reset_re.search(reset_path), reset_path)
-        for non_reset_path in ("/", "/api/status", "/reset-password", "/user/reset/confirm"):
-            self.assertIsNone(reset_re.search(non_reset_path), non_reset_path)
+        self.assertNotRegex(log_req_block, r"default\s+\$request;")
+        pay_pat_match = re.search(
+            r'~(\^[^\s]+)\s+"\$request_method /pay/result/\[redacted\] \$server_protocol";',
+            log_req_block,
+        )
+        self.assertIsNotNone(pay_pat_match)
+        assert pay_pat_match
+        pay_re = re.compile(pay_pat_match.group(1))
+        for pay_path in ("/pay/result/abc123", "/pay/result/", "/pay/result/a/b"):
+            self.assertIsNotNone(pay_re.search(pay_path), pay_path)
+        for other_path in ("/", "/api/status", "/pay/results", "/reset", "/docs/pay/result/x"):
+            self.assertIsNone(pay_re.search(other_path), other_path)
         self.assertIn('"$adty_log_request"', nginx_conf)
         self.assertNotIn('"$request"', nginx_conf)
         self.assertNotIn("http80-extra", nginx_conf)
