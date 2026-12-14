@@ -2344,17 +2344,78 @@ class CertificateEnvironmentTests(unittest.TestCase):
                             self.assertEqual(sync_edge.run_sync(cfg), "updated", "restart/retry must recover using target material")
                         self.assertFalse((root / "certs" / "old.key").exists())
 
+    @staticmethod
+    def _manifest_response(status: int, body: dict):
+        conn = mock.Mock()
+        response = conn.getresponse.return_value
+        response.status = status
+        response.getheader.side_effect = lambda name: '"new"' if name == "ETag" else ""
+        response.read.return_value = json.dumps(body).encode()
+        return mock.patch.object(sync_edge, "DirectHTTPSConnection", return_value=conn)
+
+    def test_manifest_api_errors_follow_fetch_failure_policy(self) -> None:
+        unavailable = "Service temporarily unavailable"
+        error = {"success": False, "message": unavailable, "message_key": unavailable}
+        legacy = {"success": False, "message": "Operation failed", "message_key": "Operation failed"}
+        for status, body, previous, pending in [
+            (503, error, "production", False),
+            (503, dict(error, message_params={}), "staging", False),
+            (503, self._manifest("staging"), "production", False),
+            (200, legacy, "production", False),
+            (200, {"success": False, "message": "internal detail"}, "staging", False),
+            (200, legacy, None, False),
+            (200, legacy, "unknown", False),
+            (200, legacy, "staging", True),
+        ]:
+            with self.subTest(status=status, previous=previous, pending=pending), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                cfg = self._seed_previous(root, previous)
+                state_path = root / ".manifest-state.json"
+                state = sync_edge.load_state(state_path)
+                state["environment_transition_pending"] = pending
+                sync_edge.save_state(state_path, state)
+                expected = "HTTP 503" if status == 503 else "success=false"
+                with self._manifest_response(status, body), mock.patch.object(sync_edge, "_run_nginx_cmd") as nginx:
+                    with self.assertRaisesRegex(sync_edge.SyncError, expected) as failure:
+                        sync_edge.run_sync(cfg)
+                if "message" in body:
+                    self.assertNotIn(body["message"], str(failure.exception))
+                if previous in ("production", "staging") and not pending:
+                    nginx.assert_not_called()
+                    self.assertEqual(sync_edge.load_state(state_path), state)
+                    self.assertEqual((root / "certs" / "old.key").read_text(), "OLD_KEY")
+                    self.assertEqual((root / "certs" / "old.pem").read_text(), "OLD_CERT")
+                    self.assertEqual((root / "sites" / "old.conf").read_text(), "OLD_TLS :8443")
+                    self.assertEqual((root / "stream-map.conf").read_text(), "OLD_TLS :8443")
+                else:
+                    self.assertFalse((root / "certs" / "old.key").exists())
+                    self.assertNotIn("OLD_TLS", (root / "stream-map.conf").read_text())
+
     def test_invalid_environment_revokes_unknown_old_tls(self) -> None:
-        for environment in [None, "", "preview", 1]:
-            with self.subTest(environment=environment), tempfile.TemporaryDirectory() as tmp:
+        missing = self._manifest("production")
+        del missing["certificate_environment"]
+        mixed = [
+            {"success": False, "message": "failed", "version": "new"},
+            {"success": False, "edge_mainland_enabled": False},
+            {"success": False, "certificate_environment": "production"},
+            dict(self._manifest("staging"), success=False),
+        ]
+        for status, manifest in [
+            (200, missing),
+            *((200, self._manifest(env)) for env in [None, "", "preview", 1]),
+            (200, {"success": 0, "message": "not a boolean"}),
+            *((status, body) for status in (200, 503) for body in mixed),
+        ]:
+            with self.subTest(status=status, fields=list(manifest), env=manifest.get("certificate_environment")), tempfile.TemporaryDirectory() as tmp:
                 root = pathlib.Path(tmp)
                 cfg = self._seed_previous(root, "production")
-                manifest = self._manifest(environment)
-                with mock.patch.object(sync_edge, "fetch_manifest", return_value=(200, '"new"', manifest)), mock.patch.object(sync_edge, "_run_nginx_cmd"):
-                    with self.assertRaisesRegex(sync_edge.SyncError, "certificate_environment"):
+                with self._manifest_response(status, manifest), mock.patch.object(sync_edge, "_run_nginx_cmd"):
+                    with self.assertRaisesRegex(sync_edge.SyncError, "certificate_environment|success=false"):
                         sync_edge.run_sync(cfg)
-                self.assertFalse((root / "certs" / "old.key").exists())
-                self.assertNotIn("127.0.0.1:8443;", (root / "stream-map.conf").read_text())
+                self.assertEqual(sync_edge.load_state(root / ".manifest-state.json"), {"environment_transition_pending": True})
+                self.assertEqual(list((root / "certs").iterdir()), [])
+                self.assertEqual(list((root / "sites").iterdir()), [])
+                self.assertNotIn(":8443", (root / "stream-map.conf").read_text())
 
     def test_fetch_failure_respects_pending_or_unknown_environment(self) -> None:
         for previous, pending in [(None, False), ("staging", True), ("production", False)]:
@@ -2444,6 +2505,11 @@ class CertificateEnvironmentTests(unittest.TestCase):
                 sync_edge.run_sync(cfg, reload_nginx=False)
             subprocess.run([str(wrapper)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
             try:
+                wait_for_peer(fingerprints["production"])
+                # A legacy business error must not interrupt established production TLS.
+                with self._manifest_response(200, {"success": False, "message": "Operation failed"}):
+                    with self.assertRaisesRegex(sync_edge.SyncError, "success=false"):
+                        sync_edge.run_sync(cfg)
                 wait_for_peer(fingerprints["production"])
                 for env in ["staging", "production"]:
                     missing = dict(manifests[env], wildcard_certs=[])

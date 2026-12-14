@@ -19,7 +19,7 @@ ADTY AI 中国大陆首页加速无状态香港边缘节点（Stateless Hong Kon
 
 升级期间固定网站证书环境。等所有 Edge 都能识别 `certificate_environment` 后，才可切换 `production` 和 `staging`。网站证书环境与源站验证回源客户端的模式分别管理。
 
-1. **先升级全部 API 实例。** 完成 `(cert_name, environment)` 迁移。从已放行的节点带 `X-Adty-Edge-Token` 直连各 API 实例，首次 `GET /api/adty/internal/edge/manifest` 不带 `If-None-Match`。确认返回完整的 200 清单，`certificate_environment` 与预期环境一致，`ETag` 对应 `version`，并检查路由及证书就绪情况。不要记录清单正文。HTTP 200 也可能携带 `success: false` 错误响应，不能凭状态码或 304 判断清单已就绪。
+1. **先升级全部 API 实例。** 完成 `(cert_name, environment)` 迁移。从已放行的节点带 `X-Adty-Edge-Token` 直连各 API 实例，首次 `GET /api/adty/internal/edge/manifest` 不带 `If-None-Match`。确认返回完整的 200 清单，`certificate_environment` 与预期环境一致，`ETag` 对应 `version`，并检查路由及证书就绪情况。不要记录清单正文。新 API 构建清单失败时返回 HTTP 503 和 `success: false`，旧 API 可能以 HTTP 200 返回错误体。不能凭状态码或 304 判断清单已就绪。
 2. **源站先观察，再逐台升级 Edge。** 源站在 `prepare` 下配置同环境的信任包，再启用 `observe`。观察模式允许缺证，拒绝验证失败的证书。为节点装好下文的客户端凭据，逐台重建容器。确认首次完整同步成功、清单未变时返回 304，并验证网站握手、正常页面、关站跳转和节点探活，再升级下一台。新 Edge 收到缺少环境字段的旧清单会撤除本地 TLS。
 3. **验证四条回源链路后才强制。** 按 API 仓库 `docs/adty/deploy.md` 核对普通 Cloudflare、SaaS 自定义域名、每台 Edge 的页面回源和 Python 清单直连。用实际到达源站的新连接核对 Host、SNI 及 `origin_client_verify="SUCCESS"`。任一路径未验证就保留 `observe`。切到 `enforce` 后，确认旧 worker 退出，复测四条合法链路均可用。另须确认源站拒绝缺证和无效证书，并拒绝令牌错误或经过 Cloudflare 转发的清单请求。
 
@@ -96,8 +96,12 @@ docker run -d \
 
 打开源站后台「分站管理 → 域名设置 → 中国大陆首页加速」：
 
-- 将新香港 VPS 公网 IPv4 填入「边缘节点 IPv4 地址（每行一个）」，保存（自动同步 Cloudflare `cn.adtyaicf.top` 灰云 A 记录；回落目标默认 `edge.adtyaicf.top`、平台根域默认 `adtyai-fz.top`、主站默认 `www.adtyai.com`）。
+- 将新香港 VPS 公网 IPv4 填入「边缘节点 IPv4 地址（每行一个）」，保存（自动同步 Cloudflare `cn.adtyaicf.top` 灰云 A 记录；回落目标默认 `edge.adtyaicf.top`、平台根域默认 `adtyai-fz.top`）。
 - 点击「立即探活」确认源站到该节点的 HTTPS 探活返回健康。
+
+**主站加速**：`edge_main_site_host` 必须与 `ServerAddress` 的主机名一致，不能占用分站或 API 域名。`edge_main_site_origin_sni` 只影响回源 TLS 校验，不改写 HTTP Host。换域时先关闭主站加速，修改主站地址，再用新域名重新启用。旧配置不一致或与分站重名时，源站清单不再下发该域名的主站或分站路由。
+
+**平台分站网站域名**：`pending` 时仅用默认线路经 Cloudflare 完成 HTTPS 绑定探测，不进入 Edge 白名单。源站会在下次域名同步时清理旧 `pending` 域名的托管 `internal` 记录，旧 DNS 缓存到期前探测可能仍需重试。激活后先进入清单，下一轮域名同步再按配置写入大陆线路。平台 API 域名始终只走默认线路。
 
 ### 4. 可选：宿主机开启 BBR 与 UFW 防火墙
 
@@ -152,7 +156,9 @@ sudo sysctl --system
 
 源站按 `(cert_name, environment)` 分别保留正式 `production` 和测试 `staging` 的最近材料，切换设置不会覆盖另一环境。Edge 只接收清单 `certificate_environment` 指定的当前环境，不保存双环境备份。该字段参与清单版本计算。
 
-历史状态缺少环境字段或上次切换尚未完成时，节点会丢弃旧 ETag，要求重新取完整清单。此时若源站不可达或只返回 304，节点会撤除旧 TLS。环境已确认且没有待完成的切换时，普通拉取失败保留当前配置。
+- **拉取失败**：源站不可达或返回纯错误体（HTTP 503 或旧版 HTTP 200，仅含 `success: false` 和可选的 `message`、`message_key`、`message_params`）时，节点报错并等待重试。仅当本地已确认 `production` 或 `staging` 且切换已完成，才保留原证书、路由和 ETag。
+- **环境未确认**：本地环境缺失、未知或仍在切换时，节点不发送旧 ETag，必须重新取得完整清单。拉取失败或只收到 304 时撤除旧 TLS。
+- **清单无效**：清单缺少 `certificate_environment`、环境值无效，或 `success: false` 与清单字段同时出现时（包括 HTTP 503），节点立即撤除旧 TLS，不应用响应中的证书和路由。下次同步须重新获取完整清单。
 
 切换时先撤除旧环境的证书和本地 TLS 路由，再应用目标材料。目标材料未就绪时，仅使用通过现有防环验证的 Cloudflare 透传；不符合透传条件则拒绝握手。跨环境撤除不受域名数量保护或证书保留天数阻挡。同环境更新仍保留数量保护和失败回滚。
 

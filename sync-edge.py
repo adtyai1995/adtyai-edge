@@ -468,15 +468,17 @@ def fetch_manifest(cfg: EdgeConfig, etag: str = "") -> tuple[int, str, dict[str,
         resp_etag = (resp.getheader("ETag") or "").strip()
         if resp.status == 304:
             return 304, resp_etag or etag, None
-        if resp.status != 200:
-            raise SyncError(f"Manifest request failed with HTTP {resp.status}")
+        # A non-200 response may still carry a contradictory API envelope.
+        # Pass JSON objects to run_sync so it can classify status and body together.
         try:
             payload = json.loads(body.decode("utf-8"))
         except Exception as exc:
+            if resp.status != 200:
+                raise SyncError(f"Manifest request failed with HTTP {resp.status}") from None
             raise SyncError(f"Manifest response is not valid JSON: {exc}") from exc
         if not isinstance(payload, dict):
             raise SyncError("Manifest JSON must be an object")
-        return 200, resp_etag, payload
+        return resp.status, resp_etag, payload
     finally:
         conn.close()
 
@@ -1607,7 +1609,8 @@ def run_sync(cfg: EdgeConfig, reload_nginx: bool = True) -> str:
         prev_etag = str(state.get("etag") or "")
         previous_environment = state.get("certificate_environment")
         transition_pending = bool(state.get("environment_transition_pending"))
-        if previous_environment not in ("production", "staging") or transition_pending:
+        environment_confirmed = previous_environment in ("production", "staging") and not transition_pending
+        if not environment_confirmed:
             prev_etag = ""
         # Older state files may describe an incomplete render with no DNS record.
         pending_dns = state.get("unresolved_hosts")
@@ -1628,23 +1631,32 @@ def run_sync(cfg: EdgeConfig, reload_nginx: bool = True) -> str:
 
         try:
             status, etag, manifest = fetch_manifest(cfg, etag=prev_etag)
+            # A mixed error/manifest revokes TLS even on HTTP 503. All other
+            # HTTP errors and pure legacy API errors are ordinary fetch failures.
+            api_failed = manifest is not None and manifest.get("success") is False
+            if api_failed and manifest.keys() <= {"success", "message", "message_key", "message_params"}:
+                raise SyncError(f"Manifest request failed with HTTP {status}: API returned success=false")
+            if status not in (200, 304) and not api_failed:
+                raise SyncError(f"Manifest request failed with HTTP {status}")
         except BaseException:
-            if previous_environment not in ("production", "staging") or transition_pending:
+            if not environment_confirmed:
                 _activate_fail_closed(cfg, reload_nginx)
             raise
         if status == 304 or manifest is None:
-            if previous_environment not in ("production", "staging") or transition_pending:
+            if not environment_confirmed:
                 _activate_fail_closed(cfg, reload_nginx)
                 raise SyncError("Full manifest with certificate_environment required")
             return "unchanged"
 
         certs_dir = cfg.conf_dir / "certs"
         environment = manifest.get("certificate_environment")
-        if not isinstance(environment, str) or environment not in {"production", "staging"}:
+        if api_failed or environment not in ("production", "staging"):
             try:
                 save_state(state_path, {"environment_transition_pending": True})
             finally:
                 _activate_fail_closed(cfg, reload_nginx)
+            if api_failed:
+                raise SyncError("Manifest fields conflict with success=false")
             raise SyncError("manifest.certificate_environment must be production or staging")
         environment_changed = environment != previous_environment or transition_pending
         if environment_changed:
