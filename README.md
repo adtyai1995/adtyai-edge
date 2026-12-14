@@ -2,7 +2,7 @@
 
 ADTY AI 中国大陆首页加速无状态香港边缘节点（Stateless Hong Kong Edge Node）。
 
-本私有仓库只包含 Nginx 配置模板与定时同步脚本，**不包含任何证书、密钥、数据库或业务数据**。所有网站证书（主站 `www.adtyai.com`、平台通配域名 `*.adtyai-fz.top`、分站自定义域名）与域名路由清单均由源站 `adtyai-api`（默认回源域 `origin.adtyaicf.top`，大陆入口 `cn.adtyaicf.top`，Cloudflare 回落目标 `edge.adtyaicf.top`）进程内 ACME 控制面统一签发并加密存库；任意新香港 VPS 启动本容器后会在数秒内自动拉取清单并上线，更换机器、扩容多节点均零数据迁移。
+本私有仓库管理 Nginx 配置、同步脚本和公开的 Cloudflare Origin CA 根证书。网站证书（主站 `www.adtyai.com`、平台通配域名 `*.adtyai-fz.top`、分站自定义域名）由源站 `adtyai-api`（默认回源域 `origin.adtyaicf.top`，大陆入口 `cn.adtyaicf.top`，Cloudflare 回落目标 `edge.adtyaicf.top`）的 ACME 控制面签发并加密存库。香港节点启动后从源站拉取网站证书和域名路由清单。启用回源客户端验证后，换机和扩容需要为每台新节点预配自己的回源客户端凭据。
 
 ## 特性
 
@@ -13,13 +13,23 @@ ADTY AI 中国大陆首页加速无状态香港边缘节点（Stateless Hong Kon
   - 边缘节点终结 TLS 的在营分站网站域名访问合伙人文档、合作页（`/partner`）或公开合作接口（`/api/adty/partner`）时，路径不分大小写，均返回 404。主站的对应请求直接回源，关闭边缘缓存。
   - 证书尚未就绪的网站域名 → HTTP 80 自动 301 跳转 HTTPS，443 原始 TLS 流透传 Cloudflare（默认目标 `edge.adtyaicf.top`）；同步渲染前强制执行防环校验，若上游目标等于 `mainland_target` / `MAINLAND_HOST`（如 `cn.adtyaicf.top`）、命中 `edge_node_ips` / `origin_connect_ip` 或为非全局公网 IP，立即拒绝渲染该条 `passthrough_cf` 并输出明确告警日志。回落域名解析失败时暂时跳过该路由，DNS 恢复后重新拉取清单并复查目标。
   - 未知域名、0 分站随机泛域与全部 API 域名（`api-sN.adtyai-fz.top`、`api.adtyai.com` 等）→ `ssl_reject_handshake` 直接拒绝，绝不暴露源站也不代理 AI API。
-- **预检原子热重载与防误删保护**：每分钟通过 `ETag / 304` 增量拉取清单，变更先在临时目录渲染并用 `nginx -t -c` 预检通过后再原子切换并热重载，失败自动回滚到上一份可用配置，并具备大规模域名骤降保护与 `127.0.0.1:8080/healthz` 轻量探活；同时持续拦截 `.invalid` / `.example` / `.test` / `.localhost` 四类 RFC 2606 保留占位域。
+- **预检原子热重载与防误删保护**：每分钟通过 `ETag / 304` 增量拉取清单，变更先在临时目录渲染并用 `nginx -t -c` 预检通过后再原子切换并热重载，同环境更新失败时回滚，跨环境切换时先撤旧 TLS。另有大规模域名骤降保护与 `127.0.0.1:8080/healthz` 轻量探活。持续拦截 `.invalid` / `.example` / `.test` / `.localhost` 四类 RFC 2606 保留占位域。
 
-## 快速部署（新香港 VPS 3 分钟上线）
+## 联合升级与回退
+
+升级期间固定网站证书环境。等所有 Edge 都能识别 `certificate_environment` 后，才可切换 `production` 和 `staging`。网站证书环境与源站验证回源客户端的模式分别管理。
+
+1. **先升级全部 API 实例。** 完成 `(cert_name, environment)` 迁移。从已放行的节点带 `X-Adty-Edge-Token` 直连各 API 实例，首次 `GET /api/adty/internal/edge/manifest` 不带 `If-None-Match`。确认返回完整的 200 清单，`certificate_environment` 与预期环境一致，`ETag` 对应 `version`，并检查路由及证书就绪情况。不要记录清单正文。HTTP 200 也可能携带 `success: false` 错误响应，不能凭状态码或 304 判断清单已就绪。
+2. **源站先观察，再逐台升级 Edge。** 源站在 `prepare` 下配置同环境的信任包，再启用 `observe`。观察模式允许缺证，拒绝验证失败的证书。为节点装好下文的客户端凭据，逐台重建容器。确认首次完整同步成功、清单未变时返回 304，并验证网站握手、正常页面、关站跳转和节点探活，再升级下一台。新 Edge 收到缺少环境字段的旧清单会撤除本地 TLS。
+3. **验证四条回源链路后才强制。** 按 API 仓库 `docs/adty/deploy.md` 核对普通 Cloudflare、SaaS 自定义域名、每台 Edge 的页面回源和 Python 清单直连。用实际到达源站的新连接核对 Host、SNI 及 `origin_client_verify="SUCCESS"`。任一路径未验证就保留 `observe`。切到 `enforce` 后，确认旧 worker 退出，复测四条合法链路均可用。另须确认源站拒绝缺证和无效证书，并拒绝令牌错误或经过 Cloudflare 转发的清单请求。
+
+**回退按相反顺序。** 先把源站从 `enforce` 退到 `observe`，如仍拒绝现有凭据，先恢复同环境可用的信任包，必要时退到 `prepare`。确认回源恢复后再回退 Edge 客户端配置和镜像。所有依赖新字段的 Edge 都已回退后，最后才可回退 API。由 API 维护人确认旧版本与证书表兼容，保留两个环境的材料。全程固定网站证书环境，每步复查清单、页面和探活。
+
+## 新节点部署
 
 ### 1. 在源站放行新香港节点 IP
 
-先在源站服务器将新香港 VPS 的公网 IP 加入 `/etc/adtyai/edge-ips.txt` 并执行 `update-edge-ips.sh`（或手动在源站防火墙放行该 IP 访问 443，并将其加入源站 Nginx 的 `set_real_ip_from` 与 `/api/adty/internal/edge/manifest` 白名单）。
+将新节点公网 IP 追加到源站 `/etc/adtyai/edge-ips.txt` 并执行 `update-edge-ips.sh`，同时更新防火墙和 Nginx 的直连白名单。API 已配置 `ADTY_EDGE_ALLOW_IPS` 时须同步追加新 IP，否则 API 按后台节点 IP 列表放行。启用客户端证书后，这些检查和 `EDGE_TOKEN` 仍然生效。
 
 ### 2. 使用 Docker Compose 启动（推荐）
 
@@ -40,16 +50,18 @@ MAINLAND_HOST=cn.adtyaicf.top
 EDGE_IMAGE=ghcr.io/adtyai1995/adtyai-edge:sha-<7位提交哈希>
 ```
 
-启动并查看日志：
+先按下文“回源客户端证书”建立挂载目录，在 `.env` 中成对填写 `ORIGIN_CLIENT_CERT_FILE` 和 `ORIGIN_CLIENT_KEY_FILE`。准备阶段未签发时可挂载空目录并省略这两个变量。然后启动容器并查看日志。
 
 ```bash
 docker compose up -d
 docker compose logs -f
 ```
 
-看到 `adty-edge-sync: updated` 即表示已成功拉取全部证书与路由并启动。
+`adty-edge-sync: updated` 表示清单已应用。`/healthz` 只检查本地服务，还需核对网站实际握手证书及回源结果。
 
 ### 或使用单条 `docker run` 启动
+
+下面命令适用于已按“回源客户端证书”一节安装节点凭据的环境。准备阶段尚未签发证书时，先建立同一个空目录，省略两条 `ORIGIN_CLIENT_*_FILE` 参数；切换到源站强制模式前，须装好证书并带完整参数重建节点。
 
 ```bash
 docker run -d \
@@ -69,9 +81,12 @@ docker run -d \
   --tmpfs /run/adty-edge:rw,noexec,nosuid,size=64m,mode=0755 \
   --tmpfs /tmp:rw,noexec,nosuid,size=64m,mode=1777 \
   -v adtyai-edge-cache:/var/cache/nginx \
+  --mount type=bind,src=/etc/adtyai-edge/origin-client,dst=/etc/adty-origin-client,readonly \
   --log-opt max-size=20m --log-opt max-file=3 \
   -e ORIGIN_MANIFEST_URL="https://origin.adtyaicf.top/api/adty/internal/edge/manifest" \
   -e ORIGIN_CONNECT_IP="<源站真实公网IP>" \
+  -e ORIGIN_CLIENT_CERT_FILE="/etc/adty-origin-client/client.pem" \
+  -e ORIGIN_CLIENT_KEY_FILE="/etc/adty-origin-client/client.key" \
   -e EDGE_TOKEN="<与源站 ADTY_EDGE_TOKEN 一致>" \
   -e MAINLAND_HOST="cn.adtyaicf.top" \
   ghcr.io/adtyai1995/adtyai-edge:sha-<7位提交哈希>
@@ -109,20 +124,45 @@ sudo sysctl --system
 | `ORIGIN_MANIFEST_URL` | 是 | - | 源站内部边缘清单接口地址（HTTPS，默认回源域 `origin.adtyaicf.top`） |
 | `ORIGIN_CONNECT_IP` | 是 | - | 源站真实全局公网 IP（IPv4 或 IPv6），直连源站 443 绕过 Cloudflare；空值、域名或非公网地址直接拒绝启动 |
 | `EDGE_TOKEN` | 是 | - | 鉴权令牌，须与源站环境变量 `ADTY_EDGE_TOKEN` 一致 |
+| `ORIGIN_CLIENT_DIR` | 否（Compose） | `/etc/adtyai-edge/origin-client` | 供容器只读挂载的宿主机目录 |
+| `ORIGIN_CLIENT_CERT_FILE` | 启用客户端证书时 | - | 容器内客户端证书与所需中间 CA 的 PEM 链，例如 `/etc/adty-origin-client/client.pem` |
+| `ORIGIN_CLIENT_KEY_FILE` | 启用客户端证书时 | - | 容器内未加密客户端私钥路径，例如 `/etc/adty-origin-client/client.key`。两个客户端文件路径须成对设置 |
 | `EDGE_IMAGE` | 是（Compose） | - | 强制锁定不可变镜像标签 `ghcr.io/adtyai1995/adtyai-edge:sha-<7位提交哈希>`（禁用 `:latest`） |
 | `MAINLAND_HOST` | 否 | - | 中国大陆加速入口域名（如 `cn.adtyaicf.top`），用于 `passthrough_cf` 防环校验 |
 | `EDGE_NODE_IPS` | 否 | - | 逗号分隔的本机/边缘节点公网 IP 列表，用于 `passthrough_cf` 防环校验 |
 | `EDGE_RO_DIR` | 否 | `/etc/nginx/adty-edge-ro` | 镜像内置只读资产目录（静态包含文件与 Origin CA 证书包） |
 | `EDGE_CONF_DIR` | 否 | `/run/adty-edge` | 运行时动态配置与证书同步目录（由 `tmpfs` 承接） |
+| `NGINX_PID_FILE` | 否 | `/run/nginx.pid` | 与 Nginx 的 `pid` 指令一致；用于校验 master 身份和配置损坏时直接停机 |
 | `SYNC_INTERVAL` | 否 | `60` | 轮询源站清单间隔（秒） |
 | `ENABLE_IPV6` | 否 | `auto` | `auto` 自动探测宿主机 IPv6；设为 `0` 强制仅监听 IPv4 |
-| `CERT_RETENTION_DAYS` | 否 | `7` | 已下线证书在容器内的保留天数 |
+| `CERT_RETENTION_DAYS` | 否 | `7` | 同环境已下线证书在容器内的保留天数；跨环境立即清除旧材料 |
 | `MIN_DROP_RATIO` | 否 | `0.5` | 大陆加速开启且上次至少有 10 个域名时，按本次有效数除以上次数量计算保留比例，低于阈值拒绝应用；恰好达到阈值可通过数量检查 |
 | `ALLOW_MASS_DROP` | 否 | `0` | 设为 `1` 可临时绕过域名骤降及泛域证书保护 |
 
+## 回源客户端证书
+
+每个节点的一对客户端凭据由该节点 Nginx 的 HTTPS 页面回源（含 `redirect_only`）与 Python 直连清单抓取共用。Python 按清单 URL 的主机名校验源服务器；Nginx 按清单指定的 SNI 校验源服务器，转发原 Host。网站服务证书由 ACME 控制面发放。Cloudflare 透传按对应 Zone 的 AOP 配置回源。
+
+1. 在源站准备或观察模式下，为每个节点签发专用 `clientAuth` 客户端证书。正式和测试使用独立的 CA 及宿主机目录，保留各自最近一次可用的材料。
+2. 在宿主机建 `ORIGIN_CLIENT_DIR`（默认 `/etc/adtyai-edge/origin-client`），由 root 持有并设为 `0700`，私钥 `0600`。把 PEM 客户端链与未加密私钥放入此目录。Compose 只读挂载该目录，两个文件路径写入 `.env`；原生 `docker run` 使用上面的同一只读挂载与容器内文件路径，换目录时同步修改 `src`。镜像、仓库、`.env` 的值及日志均禁止写入证书或私钥正文。在准备阶段可保留空目录并省略两个客户端文件路径。
+3. 每次换路径或轮换凭据后，以新容器加载挂载材料，逐节点核对正常页、关站跳转、清单 200/304 和源站 `origin_client_verify="SUCCESS"`。回源强制由源站部署人按 API 部署文档确认普通 Cloudflare、SaaS、Edge 页与 Python 四条链路后切换。
+4. 回退先让源站恢复能接收现有凭据的模式或可信 CA，再将对应环境的上一组客户端文件恢复到只读挂载目录并重建容器。回退后核对页面、清单和节点健康。轮换不同 CA 时先让源站同时信任同环境的新旧 CA，所有节点切换并验证后再退役旧 CA。
+
+## 证书环境切换与恢复
+
+源站按 `(cert_name, environment)` 分别保留正式 `production` 和测试 `staging` 的最近材料，切换设置不会覆盖另一环境。Edge 只接收清单 `certificate_environment` 指定的当前环境，不保存双环境备份。该字段参与清单版本计算。
+
+历史状态缺少环境字段或上次切换尚未完成时，节点会丢弃旧 ETag，要求重新取完整清单。此时若源站不可达或只返回 304，节点会撤除旧 TLS。环境已确认且没有待完成的切换时，普通拉取失败保留当前配置。
+
+切换时先撤除旧环境的证书和本地 TLS 路由，再应用目标材料。目标材料未就绪时，仅使用通过现有防环验证的 Cloudflare 透传；不符合透传条件则拒绝握手。跨环境撤除不受域名数量保护或证书保留天数阻挡。同环境更新仍保留数量保护和失败回滚。
+
+跨环境预检、配置检查或 reload 失败会保持无旧证书的安全配置。撤旧 TLS 时会等待新 worker 生效及持有旧证书的 worker 退出；无法在五秒内确认时转入安全配置处理。安全配置准备、检查或生效也失败时，通过 Linux pidfd 校验并直接终止 master，避免停机命令被坏配置挡住。切换期间的长连接可能中断。停止后的节点由容器重启策略重新启动；不要手工恢复旧环境的运行目录。
+
+切回正式环境时，在源站改回 `production`，等待 Edge 重新取清单并检查网站握手证书及节点探活；源站会复用仍有效的正式材料。测试签发失败不能作为复用正式证书的理由。仅修改本地状态文件不能切换环境。
+
 ## 换机流程（零停机）
 
-1. 在新香港 VPS 跑起本容器；在源站白名单加入新 IP，后台先**追加**新 IP 保存（新旧双节点并行）。
+1. 先放行新 IP、配置新节点专用凭据，再按新节点部署流程启动容器。后台**追加**新 IP，保留旧节点并行运行。
 2. 在后台点击「立即探活」确认新节点健康。
 3. 从后台删除旧 IP 并保存，随后直接销毁旧香港 VPS，并在源站白名单移除旧 IP。
 

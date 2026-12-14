@@ -12,6 +12,7 @@ import os
 import pathlib
 import re
 import signal
+import socket
 import ssl
 import stat
 import subprocess
@@ -599,9 +600,10 @@ class SyncEdgeTests(unittest.TestCase):
             cfg = self._make_cfg(root)
             sync_edge.save_state(
                 root / ".manifest-state.json",
-                {"etag": '"old"', "version": "old", "domain_count": 20, "wildcard_count": 0, "synced_at": 1},
+                {"certificate_environment": "production", "etag": '"old"', "version": "old", "domain_count": 20, "wildcard_count": 0, "synced_at": 1},
             )
             small_manifest = {
+                "certificate_environment": "production",
                 "version": "new",
                 "edge_mainland_enabled": True,
                 "platform_root_domains": [],
@@ -619,7 +621,7 @@ class SyncEdgeTests(unittest.TestCase):
             # Wildcard drop from >0 to 0 must be blocked even when total domain_count < 10.
             sync_edge.save_state(
                 root / ".manifest-state.json",
-                {"etag": '"old2"', "version": "old2", "domain_count": 1, "wildcard_count": 1, "synced_at": 1},
+                {"certificate_environment": "production", "etag": '"old2"', "version": "old2", "domain_count": 1, "wildcard_count": 1, "synced_at": 1},
             )
             with mock.patch.object(
                 sync_edge, "fetch_manifest", return_value=(200, '"new2"', small_manifest)
@@ -638,7 +640,7 @@ class SyncEdgeTests(unittest.TestCase):
             # Allowed when edge_mainland_enabled=False.
             sync_edge.save_state(
                 root / ".manifest-state.json",
-                {"etag": '"old4"', "version": "old4", "domain_count": 2, "wildcard_count": 1, "synced_at": 1},
+                {"certificate_environment": "production", "etag": '"old4"', "version": "old4", "domain_count": 2, "wildcard_count": 1, "synced_at": 1},
             )
             disabled_manifest = dict(small_manifest, edge_mainland_enabled=False)
             with mock.patch.object(
@@ -1013,9 +1015,28 @@ class SyncEdgeTests(unittest.TestCase):
             self.assertIsNotNone(pay_re.search(pay_path), pay_path)
         for other_path in ("/", "/api/status", "/pay/results", "/reset", "/docs/pay/result/x"):
             self.assertIsNone(pay_re.search(other_path), other_path)
+        # The one-time team registration link carries its secret in the path too.
+        team_pat_match = re.search(
+            r'~(\^[^\s]+)\s+"\$request_method /team-register/\[redacted\] \$server_protocol";',
+            log_req_block,
+        )
+        self.assertIsNotNone(team_pat_match, "the team registration code must be masked in the access log")
+        assert team_pat_match
+        team_re = re.compile(team_pat_match.group(1))
+        for team_path in ("/team-register/abc123", "/team-register/", "/team-register/a/b"):
+            self.assertIsNotNone(team_re.search(team_path), team_path)
+        for other_path in ("/", "/team-registers", "/team", "/docs/team-register/x", "/pay/result/abc"):
+            self.assertIsNone(team_re.search(other_path), other_path)
         self.assertIn('"$adty_log_request"', nginx_conf)
         self.assertNotIn('"$request"', nginx_conf)
         self.assertNotIn("http80-extra", nginx_conf)
+        # The error log writes the whole request line, query string included, when a
+        # request fails upstream, and cannot be masked. Inside http only a level
+        # that never carries a request line may be kept.
+        http_error_log = re.search(r"\n    error_log\s+\S+\s+(\w+);", nginx_conf)
+        self.assertIsNotNone(http_error_log, "http must set its own error_log level")
+        assert http_error_log
+        self.assertIn(http_error_log.group(1), ("crit", "alert", "emerg"))
         for container_directive in (
             "user nginx;",
             "http2 on;",
@@ -1585,6 +1606,13 @@ class SyncEdgeTests(unittest.TestCase):
                 sync_edge.apply_and_reload(cfg, files, certs, reload_nginx=False)
             self.assertTrue((root / site_rel_keys[0]).is_file())
 
+    def test_safe_file_slug_bounds_long_hostname_and_is_stable(self) -> None:
+        host = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 56, "example.org"])
+        slug = sync_edge.safe_file_slug(host)
+        self.assertLessEqual(len(slug), 96)
+        self.assertEqual(slug, sync_edge.safe_file_slug(host))
+        self.assertNotEqual(slug, sync_edge.safe_file_slug(host[:-1]))
+
     def test_apply_and_rollback_handle_overlayfs_exdev_directory_rename(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -2041,7 +2069,7 @@ class SyncEdgeTests(unittest.TestCase):
 
             # The origin's manifest stays identical across a local DNS outage.
             def fetch(cfg, etag):
-                return (304, etag, None) if etag else (200, '"stable"', base_manifest())
+                return (304, etag, None) if etag else (200, '"stable"', dict(base_manifest(), certificate_environment="production"))
 
             with mock.patch.object(sync_edge, "fetch_manifest", side_effect=fetch), \
                  mock.patch.object(sync_edge, "apply_and_reload") as apply, \
@@ -2053,7 +2081,7 @@ class SyncEdgeTests(unittest.TestCase):
                 self.assertEqual(sync_edge.run_sync(cfg), "updated")
                 self.assertIn("pending.brand.com 127.0.0.1:8445;", apply.call_args.args[1]["stream-map.conf"])
                 self.assertEqual(sync_edge.run_sync(cfg), "unchanged")
-                self.assertEqual(apply.call_count, 2)
+                self.assertEqual(apply.call_count, 3, "initial unknown environment first revokes any old TLS")
 
     def test_redirect_only_domains_disable_edge_cache(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2225,6 +2253,241 @@ class SyncEdgeTests(unittest.TestCase):
         # Ensure partner routes are never cross-site cached.
         after = conf[idx : idx + 400]
         self.assertIn("proxy_cache off;", after)
+
+
+class CertificateEnvironmentTests(unittest.TestCase):
+    _make_cfg = SyncEdgeTests._make_cfg
+
+    def setUp(self):
+        SyncEdgeTests.setUp(self)
+        if self._testMethodName != "test_real_nginx_environment_switch_handshakes":
+            for name, value in [("_snapshot_nginx_workers", (123, {(124, "old")})), ("_wait_nginx_workers_replaced", None)]:
+                patch = mock.patch.object(sync_edge, name, return_value=value)
+                patch.start()
+                self.addCleanup(patch.stop)
+    @staticmethod
+    def _manifest(environment: str, *, material: bool = True, key: bool = True) -> dict:
+        return {
+            "version": environment,
+            "certificate_environment": environment,
+            "edge_mainland_enabled": True,
+            "fallback_origin": "origin.example.net",
+            "cloudflare_cname_target": "cf.example.net",
+            "platform_root_domains": ["example.net"],
+            "wildcard_certs": [{"root_domain": "example.net", "cert_pem": f"{environment} cert" if material else "", "key_pem": f"{environment} key" if material and key else ""}],
+            "custom_domains": [{"hostname": "customer.example.com", "action": "terminate", "cert_pem": f"{environment} custom cert" if material else "", "key_pem": f"{environment} custom key" if material and key else ""}],
+        }
+
+    def _seed_previous(self, root: pathlib.Path, environment: str | None) -> object:
+        (root / "sites").mkdir()
+        (root / "certs").mkdir()
+        (root / "certs" / "old.pem").write_text("OLD_CERT")
+        (root / "certs" / "old.key").write_text("OLD_KEY")
+        (root / "sites" / "old.conf").write_text("OLD_TLS :8443")
+        (root / "stream-map.conf").write_text("OLD_TLS :8443")
+        nginx_conf = root / "nginx.conf"
+        nginx_conf.write_text((MODULE_PATH.parent / "nginx.conf").read_text())
+        state = {"etag": '"old"', "domain_count": 20, "wildcard_count": 1, "wildcard_roots": ["example.net"], "unresolved_hosts": []}
+        if environment is not None:
+            state["certificate_environment"] = environment
+        sync_edge.save_state(root / ".manifest-state.json", state)
+        return self._make_cfg(root, nginx_conf=nginx_conf)
+
+    def test_environment_switch_never_retains_old_keys(self) -> None:
+        for previous, target in [("production", "staging"), ("staging", "production"), (None, "production")]:
+            for material, key, safe_cf in [(False, False, True), (True, False, True), (False, False, False), (True, True, True)]:
+                with self.subTest(previous=previous, target=target, material=material, key=key, safe_cf=safe_cf), tempfile.TemporaryDirectory() as tmp:
+                    root = pathlib.Path(tmp)
+                    cfg = self._seed_previous(root, previous)
+                    manifest = self._manifest(target, material=material, key=key)
+                    if not safe_cf:
+                        manifest["domain_mainland_target"] = manifest["cloudflare_cname_target"]
+                    with mock.patch.object(sync_edge, "fetch_manifest", return_value=(200, '"new"', manifest)), mock.patch.object(sync_edge, "_run_nginx_cmd"):
+                        self.assertEqual(sync_edge.run_sync(cfg), "updated")
+                    self.assertFalse((root / "certs" / "old.key").exists())
+                    self.assertFalse((root / "sites" / "old.conf").exists())
+                    text = (root / "stream-map.conf").read_text()
+                    if not material or not key:
+                        self.assertNotIn("127.0.0.1:8443;", text)
+                        self.assertEqual(list((root / "certs").iterdir()), [])
+                        self.assertEqual("127.0.0.1:8445;" in text, safe_cf)
+                    else:
+                        for path in (root / "certs").glob("*.key"):
+                            self.assertIn(target, path.read_text())
+                    state = sync_edge.load_state(root / ".manifest-state.json")
+                    self.assertEqual(state.get("certificate_environment"), target)
+                    self.assertFalse(state.get("environment_transition_pending"))
+
+    def test_cross_environment_failures_cannot_restore_old_tls(self) -> None:
+        for previous, target in [("production", "staging"), ("staging", "production")]:
+            for phase in ["staged nginx -t", "nginx -t", "nginx reload"]:
+                for attempt in [1, 2]:
+                    with self.subTest(previous=previous, target=target, phase=phase, attempt=attempt), tempfile.TemporaryDirectory() as tmp:
+                        root = pathlib.Path(tmp)
+                        cfg = self._seed_previous(root, previous)
+                        seen = 0
+                        def fail_once(cmd, prefix):
+                            nonlocal seen
+                            if prefix.startswith("staged"):
+                                staged = pathlib.Path(cmd[3]).parent.parent / "certs"
+                                self.assertFalse((staged / "old.key").exists(), "cross-environment staging copied an old key")
+                            if prefix.startswith(phase):
+                                seen += 1
+                                if seen == attempt:
+                                    raise sync_edge.SyncError("injected " + phase)
+                        with mock.patch.object(sync_edge, "fetch_manifest", return_value=(200, '"new"', self._manifest(target))), mock.patch.object(sync_edge, "_run_nginx_cmd", side_effect=fail_once):
+                            with self.assertRaises(sync_edge.SyncError):
+                                sync_edge.run_sync(cfg)
+                        self.assertFalse((root / "certs" / "old.key").exists())
+                        self.assertNotIn("127.0.0.1:8443;", (root / "stream-map.conf").read_text())
+                        with mock.patch.object(sync_edge, "fetch_manifest", return_value=(200, '"new"', self._manifest(target))), mock.patch.object(sync_edge, "_run_nginx_cmd"):
+                            self.assertEqual(sync_edge.run_sync(cfg), "updated", "restart/retry must recover using target material")
+                        self.assertFalse((root / "certs" / "old.key").exists())
+
+    def test_invalid_environment_revokes_unknown_old_tls(self) -> None:
+        for environment in [None, "", "preview", 1]:
+            with self.subTest(environment=environment), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                cfg = self._seed_previous(root, "production")
+                manifest = self._manifest(environment)
+                with mock.patch.object(sync_edge, "fetch_manifest", return_value=(200, '"new"', manifest)), mock.patch.object(sync_edge, "_run_nginx_cmd"):
+                    with self.assertRaisesRegex(sync_edge.SyncError, "certificate_environment"):
+                        sync_edge.run_sync(cfg)
+                self.assertFalse((root / "certs" / "old.key").exists())
+                self.assertNotIn("127.0.0.1:8443;", (root / "stream-map.conf").read_text())
+
+    def test_fetch_failure_respects_pending_or_unknown_environment(self) -> None:
+        for previous, pending in [(None, False), ("staging", True), ("production", False)]:
+            with self.subTest(previous=previous, pending=pending), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                cfg = self._seed_previous(root, previous)
+                state_path = root / ".manifest-state.json"
+                state = sync_edge.load_state(state_path)
+                state["environment_transition_pending"] = pending
+                sync_edge.save_state(state_path, state)
+                with mock.patch.object(sync_edge, "fetch_manifest", side_effect=sync_edge.SyncError("network unavailable")), mock.patch.object(sync_edge, "_run_nginx_cmd"):
+                    with self.assertRaisesRegex(sync_edge.SyncError, "network unavailable"):
+                        sync_edge.run_sync(cfg)
+                should_preserve = previous is not None and not pending
+                self.assertEqual((root / "certs" / "old.key").exists(), should_preserve)
+                self.assertEqual("OLD_TLS" in (root / "stream-map.conf").read_text(), should_preserve)
+
+    def test_safe_reload_failure_stops_old_nginx_workers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cfg = self._seed_previous(root, "production")
+            commands = []
+            def fail_until_stop(cmd, prefix):
+                commands.append(cmd)
+                if "stop" not in cmd:
+                    raise sync_edge.SyncError("injected validation failure")
+            with mock.patch.object(sync_edge, "fetch_manifest", return_value=(200, '"new"', self._manifest("staging"))), mock.patch.object(sync_edge, "_run_nginx_cmd", side_effect=fail_until_stop), mock.patch.object(sync_edge, "_stop_nginx_master") as stop:
+                with self.assertRaisesRegex(sync_edge.SyncError, "Nginx stopped"):
+                    sync_edge.run_sync(cfg)
+            stop.assert_called_once_with(cfg)
+            self.assertFalse((root / "certs" / "old.key").exists())
+            self.assertNotIn("127.0.0.1:8443;", (root / "stream-map.conf").read_text())
+
+    def test_safe_file_preparation_failure_stops_master(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cfg = self._seed_previous(root, "production")
+            with mock.patch.object(sync_edge, "_atomic_write_text", side_effect=OSError("tmpfs full")), mock.patch.object(sync_edge, "_stop_nginx_master") as stop:
+                with self.assertRaisesRegex(sync_edge.SyncError, "Nginx stopped"):
+                    sync_edge._activate_fail_closed(cfg, True)
+            stop.assert_called_once_with(cfg)
+
+    @unittest.skipUnless(os.environ.get("ADTY_TEST_NGINX") == "1", "requires isolated Nginx/OpenSSL container")
+    def test_real_nginx_environment_switch_handshakes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            root.chmod(0o755)
+            nginx_conf = root / "nginx.conf"
+            nginx_conf.write_text((MODULE_PATH.parent / "nginx.conf").read_text().replace("/run/adty-edge", str(root)).replace("/run/nginx.pid", str(root / "nginx.pid")))
+            (root / "listen-443.conf").write_text("listen 127.0.0.1:24443;\n")
+            (root / "listen-80.conf").write_text("listen 127.0.0.1:24080 default_server;\n")
+            wrapper = root / "nginx-wrapper"
+            wrapper.write_text('#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = "-c" ]; then exec /usr/sbin/nginx "$@"; fi\ndone\nexec /usr/sbin/nginx -c ' + str(nginx_conf) + ' "$@"\n')
+            wrapper.chmod(0o755)
+            cfg = self._make_cfg(root, nginx_bin=str(wrapper), nginx_conf=nginx_conf, nginx_reload_cmd=f"{wrapper} -s reload")
+            cfg.nginx_pid_file = root / "nginx.pid"
+            manifests = {}
+            fingerprints = {}
+            for env in ["production", "staging"]:
+                cert, key = root / f"{env}.pem", root / f"{env}.key"
+                subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", str(key), "-out", str(cert), "-days", "1", "-subj", "/CN=shop.example.net"], check=True, capture_output=True)
+                manifest = self._manifest(env)
+                manifest["custom_domains"] = []
+                manifest["domain_mainland_target"] = "cf.example.net"  # no external connections during degradation
+                manifest["wildcard_certs"][0].update(cert_pem=cert.read_text(), key_pem=key.read_text())
+                manifests[env] = manifest
+                fingerprints[env] = ssl.PEM_cert_to_DER_cert(cert.read_text())
+            tls = ssl._create_unverified_context()
+            def peer():
+                try:
+                    with socket.create_connection(("127.0.0.1", 24443), timeout=0.3) as raw:
+                        with tls.wrap_socket(raw, server_hostname="shop.example.net") as conn:
+                            return conn.getpeercert(binary_form=True)
+                except (OSError, ssl.SSLError):
+                    return None
+            def wait_for_peer(expected):
+                deadline = time.monotonic() + 5
+                while True:
+                    actual = peer()
+                    if actual == expected:
+                        return
+                    if time.monotonic() >= deadline:
+                        self.fail("Nginx served the wrong environment certificate after reload")
+                    time.sleep(0.02)
+            # Prepare startup without a running master, then use real reloads.
+            with mock.patch.object(sync_edge, "fetch_manifest", return_value=(200, '"production"', manifests["production"])):
+                sync_edge.run_sync(cfg, reload_nginx=False)
+            subprocess.run([str(wrapper)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            try:
+                wait_for_peer(fingerprints["production"])
+                for env in ["staging", "production"]:
+                    missing = dict(manifests[env], wildcard_certs=[])
+                    with mock.patch.object(sync_edge, "fetch_manifest", return_value=(200, '"missing"', missing)):
+                        sync_edge.run_sync(cfg)
+                    wait_for_peer(None)
+                    with mock.patch.object(sync_edge, "fetch_manifest", return_value=(200, f'"{env}"', manifests[env])):
+                        sync_edge.run_sync(cfg)
+                    wait_for_peer(fingerprints[env])
+                # Real staged Nginx rejects corrupt same-environment material;
+                # the original production worker/config remains usable.
+                bad = dict(manifests["production"], wildcard_certs=[{"root_domain": "example.net", "cert_pem": "invalid", "key_pem": "invalid"}])
+                with mock.patch.object(sync_edge, "fetch_manifest", return_value=(200, '"bad"', bad)):
+                    with self.assertRaises(sync_edge.SyncError):
+                        sync_edge.run_sync(cfg)
+                wait_for_peer(fingerprints["production"])
+                # A successful signaller exit alone is not a revocation ACK.
+                # Drop the first HUP and require the real worker barrier to fail
+                # closed before target material can replace the safe files.
+                real_command = sync_edge._run_nginx_cmd
+                lost_hup = False
+                def drop_one_hup(cmd, prefix):
+                    nonlocal lost_hup
+                    if prefix == "nginx reload" and not lost_hup:
+                        lost_hup = True
+                        return
+                    return real_command(cmd, prefix)
+                with mock.patch.object(sync_edge, "fetch_manifest", return_value=(200, '"staging"', manifests["staging"])), mock.patch.object(sync_edge, "_run_nginx_cmd", side_effect=drop_one_hup):
+                    with self.assertRaises(sync_edge.SyncError):
+                        sync_edge.run_sync(cfg)
+                wait_for_peer(None)
+                with mock.patch.object(sync_edge, "fetch_manifest", return_value=(200, '"production"', manifests["production"])):
+                    sync_edge.run_sync(cfg)
+                wait_for_peer(fingerprints["production"])
+                # Signaller commands also parse nginx.conf. A broken config
+                # must not prevent fail-close from stopping the live master.
+                nginx_conf.write_text(nginx_conf.read_text() + "\ninvalid_directive;\n")
+                with mock.patch.object(sync_edge, "fetch_manifest", return_value=(200, '"staging"', manifests["staging"])):
+                    with self.assertRaises(sync_edge.SyncError):
+                        sync_edge.run_sync(cfg)
+                wait_for_peer(None)
+                self.assertFalse((root / "nginx.pid").exists(), "bad configuration prevented stopping the old master")
+            finally:
+                subprocess.run([str(wrapper), "-s", "stop"], capture_output=True)
 
 
 if __name__ == "__main__":

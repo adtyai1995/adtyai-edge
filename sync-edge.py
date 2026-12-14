@@ -22,6 +22,7 @@ import math
 import os
 import pathlib
 import re
+import select
 import secrets
 import shlex
 import shutil
@@ -93,6 +94,7 @@ class EdgeConfig:
     origin_ca_file: str = ""
     nginx_bin: str = "nginx"
     nginx_conf: pathlib.Path = pathlib.Path("/etc/nginx/nginx.conf")
+    nginx_pid_file: pathlib.Path = pathlib.Path("/run/nginx.pid")
     nginx_reload_cmd: str = "nginx -s reload"
     cert_retention_days: int = 7
     min_drop_ratio: float = 0.5
@@ -100,8 +102,16 @@ class EdgeConfig:
     http_timeout: int = 20
     mainland_host: str = ""
     edge_node_ips: tuple[str, ...] = ()
+    origin_client_cert_file: str = ""
+    origin_client_key_file: str = ""
 
     def __post_init__(self) -> None:
+        client_files = (self.origin_client_cert_file, self.origin_client_key_file)
+        if any(client_files) and not all(client_files):
+            raise SyncError("ORIGIN_CLIENT_CERT_FILE and ORIGIN_CLIENT_KEY_FILE must be set together")
+        # Keep configured paths literal when Nginx reads them in TLS directives.
+        if any(path and not re.fullmatch(r"/[A-Za-z0-9_./-]+", path) for path in client_files):
+            raise SyncError("Origin client certificate and key require plain absolute file paths")
         if not math.isfinite(self.min_drop_ratio) or not (0.0 < self.min_drop_ratio <= 1.0):
             raise SyncError(
                 f"MIN_DROP_RATIO must be in (0, 1], got {self.min_drop_ratio!r}"
@@ -141,10 +151,13 @@ class EdgeConfig:
             ),
             origin_connect_ip=origin_connect_ip,
             origin_ca_file=src.get("ORIGIN_CA_FILE", "").strip(),
+            origin_client_cert_file=src.get("ORIGIN_CLIENT_CERT_FILE", "").strip(),
+            origin_client_key_file=src.get("ORIGIN_CLIENT_KEY_FILE", "").strip(),
             nginx_bin=src.get("NGINX_BIN", "nginx").strip() or "nginx",
             nginx_conf=pathlib.Path(
                 src.get("NGINX_CONF", "/etc/nginx/nginx.conf").strip() or "/etc/nginx/nginx.conf"
             ),
+            nginx_pid_file=pathlib.Path(src.get("NGINX_PID_FILE", "/run/nginx.pid").strip() or "/run/nginx.pid"),
             nginx_reload_cmd=src.get("NGINX_RELOAD_CMD", "nginx -s reload").strip()
             or "nginx -s reload",
             cert_retention_days=_parse_env_int(src, "CERT_RETENTION_DAYS", "7", minimum=1),
@@ -324,9 +337,14 @@ def escape_nginx_regex(text: str) -> str:
 
 def safe_file_slug(name: str) -> str:
     slug = re.sub(r"[^a-z0-9._-]", "_", name.lower()).strip("._") or "cert"
-    if len(slug) > 180:
+    # Keep generated names short enough for the staging tree on Windows.  The
+    # hostname itself may legally be 253 bytes, while the staging directory
+    # already consumes part of Windows' path budget.  A stable digest keeps
+    # distinct long hostnames from colliding without leaking the full name into
+    # the filename.
+    if len(slug) > 96:
         digest = hashlib.sha256(name.lower().encode("utf-8")).hexdigest()[:16]
-        slug = f"{slug[:160].rstrip('._')}_{digest}"
+        slug = f"{slug[:79].rstrip('._')}_{digest}"
     return slug
 
 
@@ -374,7 +392,11 @@ class DirectHTTPSConnection(http.client.HTTPSConnection):
 
     def connect(self) -> None:
         sock = socket.create_connection((self._connect_host, self.port), self.timeout)
-        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except BaseException:
+            sock.close()
+            raise
 
 
 def fetch_manifest(cfg: EdgeConfig, etag: str = "") -> tuple[int, str, dict[str, Any] | None]:
@@ -397,6 +419,15 @@ def fetch_manifest(cfg: EdgeConfig, etag: str = "") -> tuple[int, str, dict[str,
     if cfg.origin_ca_file:
         ssl_ctx.load_verify_locations(cafile=cfg.origin_ca_file)
     ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    if cfg.origin_client_cert_file:
+        try:
+            ssl_ctx.load_cert_chain(
+                certfile=cfg.origin_client_cert_file,
+                keyfile=cfg.origin_client_key_file,
+                password=lambda: b"",
+            )
+        except (OSError, ValueError) as exc:
+            raise SyncError("Unable to load unencrypted origin client certificate and key") from exc
 
     connect_host = validate_connect_host(cfg.origin_connect_ip)
     conn: http.client.HTTPSConnection = DirectHTTPSConnection(
@@ -624,9 +655,15 @@ def _render_site_server_block(
     slug: str,
     origin_sni: str,
     allow_partner_docs: bool,
-    ro_dir: pathlib.Path,
+    cfg: EdgeConfig,
     redirect_only: bool = False,
 ) -> str:
+    origin_client_tls = ""
+    if cfg.origin_client_cert_file:
+        origin_client_tls = (
+            f"    proxy_ssl_certificate {cfg.origin_client_cert_file};\n"
+            f"    proxy_ssl_certificate_key {cfg.origin_client_key_file};\n"
+        )
     if redirect_only:
         return (
             f"# {comment}\n"
@@ -640,7 +677,8 @@ def _render_site_server_block(
             "    ssl_session_timeout 1d;\n"
             "    ssl_session_tickets off;\n"
             f'    set $adty_origin_sni "{origin_sni}";\n'
-            f"    include {ro_dir.as_posix()}/origin-proxy-redirect-only.conf;\n"
+            f"{origin_client_tls}"
+            f"    include {cfg.ro_dir.as_posix()}/origin-proxy-redirect-only.conf;\n"
             "}\n"
         )
     allow_partner_flag = 1 if allow_partner_docs else 0
@@ -657,7 +695,8 @@ def _render_site_server_block(
         "    ssl_session_tickets off;\n"
         f'    set $adty_origin_sni "{origin_sni}";\n'
         f"    set $adty_allow_partner_docs {allow_partner_flag};\n"
-        f"    include {ro_dir.as_posix()}/origin-proxy.conf;\n"
+        f"{origin_client_tls}"
+        f"    include {cfg.ro_dir.as_posix()}/origin-proxy.conf;\n"
         "}\n"
     )
 
@@ -900,7 +939,7 @@ def render_configs(
                             slug=slug,
                             origin_sni=fallback_origin,
                             allow_partner_docs=False,
-                            ro_dir=cfg.ro_dir,
+                            cfg=cfg,
                             redirect_only=False,
                         )
                     if redirect_subs:
@@ -915,7 +954,7 @@ def render_configs(
                                 slug=slug,
                                 origin_sni=fallback_origin,
                                 allow_partner_docs=False,
-                                ro_dir=cfg.ro_dir,
+                                cfg=cfg,
                                 redirect_only=True,
                             )
                         )
@@ -950,7 +989,7 @@ def render_configs(
                         slug=slug,
                         origin_sni=fallback_origin,
                         allow_partner_docs=False,
-                        ro_dir=cfg.ro_dir,
+                        cfg=cfg,
                         redirect_only=False,
                     )
                     if redirect_subs:
@@ -962,7 +1001,7 @@ def render_configs(
                                 slug=slug,
                                 origin_sni=fallback_origin,
                                 allow_partner_docs=False,
-                                ro_dir=cfg.ro_dir,
+                                cfg=cfg,
                                 redirect_only=True,
                             )
                         )
@@ -989,7 +1028,7 @@ def render_configs(
                     slug=slug,
                     origin_sni=dom["origin_sni"],
                     allow_partner_docs=dom["allow_partner_docs"],
-                    ro_dir=cfg.ro_dir,
+                    cfg=cfg,
                     redirect_only=(dom["mode"] == "redirect_only"),
                 )
                 rendered_custom_count += 1
@@ -1360,16 +1399,13 @@ def apply_and_reload(
     cert_files: dict[str, tuple[str, str]],
     now: float | None = None,
     reload_nginx: bool = True,
+    environment_changed: bool = False,
 ) -> None:
     now_ts = time.time() if now is None else now
-    cfg.conf_dir.mkdir(parents=True, exist_ok=True)
     certs_dir = cfg.conf_dir / "certs"
     sites_dir = cfg.conf_dir / "sites"
-    certs_dir.mkdir(parents=True, exist_ok=True)
-    sites_dir.mkdir(parents=True, exist_ok=True)
-
-    stage_root = pathlib.Path(tempfile.mkdtemp(dir=cfg.conf_dir, prefix=".stage-"))
-    backup_dir = pathlib.Path(tempfile.mkdtemp(prefix="adty-edge-backup-"))
+    stage_root = None
+    backup_dir = None
 
     def _rollback_snapshot() -> None:
         for name in MANAGED_TOP_FILES:
@@ -1390,6 +1426,12 @@ def apply_and_reload(
 
     snapshot_ready = False
     try:
+        cfg.conf_dir.mkdir(parents=True, exist_ok=True)
+        certs_dir.mkdir(parents=True, exist_ok=True)
+        sites_dir.mkdir(parents=True, exist_ok=True)
+        stage_root = pathlib.Path(tempfile.mkdtemp(dir=cfg.conf_dir, prefix=".stage-"))
+        backup_dir = pathlib.Path(tempfile.mkdtemp(prefix="adty-edge-backup-"))
+        old_workers = _snapshot_nginx_workers(cfg) if environment_changed and reload_nginx else None
         # Phase 1: render complete new certs and configs into an isolated staging directory
         # on the same filesystem without touching live files.
         os.chmod(stage_root, 0o755)
@@ -1400,7 +1442,8 @@ def apply_and_reload(
         os.chmod(stage_certs, 0o755)
         os.chmod(stage_sites, 0o755)
 
-        shutil.copytree(certs_dir, stage_certs, dirs_exist_ok=True, copy_function=_copy_cert_file)
+        if not environment_changed:
+            shutil.copytree(certs_dir, stage_certs, dirs_exist_ok=True, copy_function=_copy_cert_file)
         for slug, (cert_pem, key_pem) in cert_files.items():
             write_cert_pair(stage_certs, slug, cert_pem, key_pem)
 
@@ -1442,17 +1485,119 @@ def apply_and_reload(
             if reload_nginx:
                 try:
                     _run_nginx_cmd(shlex.split(cfg.nginx_reload_cmd), "nginx reload")
+                    if old_workers is not None:
+                        _wait_nginx_workers_replaced(cfg, old_workers)
                 except SyncError as exc:
                     raise SyncError(f"{exc}; rolled back previous config") from exc
         except BaseException:
-            if snapshot_ready:
+            if snapshot_ready and not environment_changed:
                 _rollback_snapshot()
             raise
 
         prune_expired_certs(certs_dir, set(cert_files.keys()), cfg.cert_retention_days, now_ts)
+    except BaseException:
+        if environment_changed:
+            # Neither staged validation nor reload failure may revive certificates
+            # from an environment that has just been revoked.
+            _activate_fail_closed(cfg, reload_nginx)
+        raise
     finally:
-        shutil.rmtree(stage_root, ignore_errors=True)
-        shutil.rmtree(backup_dir, ignore_errors=True)
+        if stage_root is not None:
+            shutil.rmtree(stage_root, ignore_errors=True)
+        if backup_dir is not None:
+            shutil.rmtree(backup_dir, ignore_errors=True)
+
+
+def _nginx_master_pid(cfg: EdgeConfig) -> int:
+    pid = int(cfg.nginx_pid_file.read_text().strip())
+    if pid <= 1 or not pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().startswith(b"nginx: master process "):
+        raise SyncError("Nginx master identity could not be verified")
+    return pid
+
+
+def _snapshot_nginx_workers(cfg: EdgeConfig) -> tuple[int, set[tuple[int, str]]]:
+    master = _nginx_master_pid(cfg)
+    workers = set()
+    children = pathlib.Path(f"/proc/{master}/task/{master}/children").read_text().split()
+    for raw_pid in children:
+        pid = int(raw_pid)
+        try:
+            if pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().startswith(b"nginx: worker process"):
+                # Include kernel start time so PID reuse cannot be mistaken for
+                # an old worker still serving the previous environment.
+                started = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[19]
+                workers.add((pid, started))
+        except FileNotFoundError:
+            continue
+    return master, workers
+
+
+def _wait_nginx_workers_replaced(cfg: EdgeConfig, previous: tuple[int, set[tuple[int, str]]]) -> None:
+    deadline = time.monotonic() + 5
+    while True:
+        current = _snapshot_nginx_workers(cfg)
+        if current[0] != previous[0]:
+            raise SyncError("Nginx master changed during certificate revocation")
+        if current[1] and not current[1].intersection(previous[1]):
+            return
+        if time.monotonic() >= deadline:
+            raise SyncError("Nginx did not retire workers holding revoked certificates")
+        time.sleep(0.02)
+
+
+def _stop_nginx_master(cfg: EdgeConfig) -> None:
+    pid = _nginx_master_pid(cfg)
+    # Linux pidfd pins the process identity. Stop never parses nginx.conf, and
+    # can never signal an unrelated process that subsequently reuses this PID.
+    descriptor = os.pidfd_open(pid)
+    try:
+        if _nginx_master_pid(cfg) != pid:
+            raise SyncError("Nginx master changed before stop")
+        try:
+            signal.pidfd_send_signal(descriptor, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        if not select.select([descriptor], [], [], 5)[0]:
+            raise SyncError("Nginx master did not confirm shutdown")
+    finally:
+        os.close(descriptor)
+
+
+def _activate_fail_closed(cfg: EdgeConfig, reload_nginx: bool) -> None:
+    try:
+        old_workers = _snapshot_nginx_workers(cfg) if reload_nginx else None
+        files, _, _ = render_configs({"edge_mainland_enabled": False}, cfg, cfg.conf_dir / "certs")
+        with tempfile.TemporaryDirectory(dir=cfg.conf_dir, prefix=".fail-closed-") as tmp:
+            empty = pathlib.Path(tmp) / "empty"
+            empty.mkdir()
+            _sync_dir_in_place(empty, cfg.conf_dir / "sites")
+            _sync_dir_in_place(empty, cfg.conf_dir / "certs")
+            for name, content in files.items():
+                _atomic_write_text(cfg.conf_dir / name, content, 0o644)
+        _run_nginx_cmd([cfg.nginx_bin, "-t"], "fail-closed nginx -t")
+        if reload_nginx:
+            _run_nginx_cmd(shlex.split(cfg.nginx_reload_cmd), "fail-closed nginx reload")
+            _wait_nginx_workers_replaced(cfg, old_workers)
+    except BaseException as exc:
+        # Old workers can still hold certificates in memory. Stop them if the
+        # safe configuration cannot be activated; leaving old TLS running is unsafe.
+        if reload_nginx:
+            try:
+                _stop_nginx_master(cfg)
+            except BaseException as stop_exc:
+                raise SyncError(f"Failed to activate safe config and stop Nginx: {stop_exc}") from exc
+        outcome = "Nginx stopped" if reload_nginx else "startup aborted"
+        raise SyncError(f"Nginx safe configuration could not be activated; {outcome}") from exc
+
+
+def _certificate_free_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
+    safe = dict(manifest)
+    safe["wildcard_certs"] = []
+    safe["custom_domains"] = [
+        {**item, "action": "passthrough_cf", "cert_pem": "", "key_pem": ""}
+        for item in manifest.get("custom_domains") or []
+    ]
+    return safe
 
 
 def run_sync(cfg: EdgeConfig, reload_nginx: bool = True) -> str:
@@ -1460,6 +1605,10 @@ def run_sync(cfg: EdgeConfig, reload_nginx: bool = True) -> str:
         state_path = cfg.conf_dir / ".manifest-state.json"
         state = load_state(state_path)
         prev_etag = str(state.get("etag") or "")
+        previous_environment = state.get("certificate_environment")
+        transition_pending = bool(state.get("environment_transition_pending"))
+        if previous_environment not in ("production", "staging") or transition_pending:
+            prev_etag = ""
         # Older state files may describe an incomplete render with no DNS record.
         pending_dns = state.get("unresolved_hosts")
         if not isinstance(pending_dns, list) or any(_resolve_host_ips(host) for host in pending_dns):
@@ -1477,31 +1626,70 @@ def run_sync(cfg: EdgeConfig, reload_nginx: bool = True) -> str:
             if parsed_prev:
                 prev_wildcard_roots = parsed_prev
 
-        status, etag, manifest = fetch_manifest(cfg, etag=prev_etag)
+        try:
+            status, etag, manifest = fetch_manifest(cfg, etag=prev_etag)
+        except BaseException:
+            if previous_environment not in ("production", "staging") or transition_pending:
+                _activate_fail_closed(cfg, reload_nginx)
+            raise
         if status == 304 or manifest is None:
+            if previous_environment not in ("production", "staging") or transition_pending:
+                _activate_fail_closed(cfg, reload_nginx)
+                raise SyncError("Full manifest with certificate_environment required")
             return "unchanged"
 
         certs_dir = cfg.conf_dir / "certs"
+        environment = manifest.get("certificate_environment")
+        if not isinstance(environment, str) or environment not in {"production", "staging"}:
+            try:
+                save_state(state_path, {"environment_transition_pending": True})
+            finally:
+                _activate_fail_closed(cfg, reload_nginx)
+            raise SyncError("manifest.certificate_environment must be production or staging")
+        environment_changed = environment != previous_environment or transition_pending
+        if environment_changed:
+            # Persist before touching live files so a crash/restart cannot accept
+            # a 304 or restore the old environment from the previous state file.
+            try:
+                save_state(state_path, {"certificate_environment": environment, "environment_transition_pending": True})
+            except BaseException:
+                _activate_fail_closed(cfg, reload_nginx)
+                raise
+            try:
+                safe_files, _, _ = render_configs(_certificate_free_manifest(manifest), cfg, certs_dir)
+            except Exception:
+                safe_files, _, _ = render_configs({"edge_mainland_enabled": False}, cfg, certs_dir)
+            # Revoke old TLS first. The subsequent normal apply may roll back
+            # only to this certificate-free configuration.
+            apply_and_reload(cfg, safe_files, {}, reload_nginx=reload_nginx, environment_changed=True)
         unresolved_hosts: set[str] = set()
         rendered_files, cert_files, active_count = render_configs(manifest, cfg, certs_dir, unresolved_hosts)
         active_wildcard_roots = collect_manifest_wildcard_roots(manifest)
         active_wildcard_count = len(active_wildcard_roots)
-        check_mass_drop(
-            cfg,
-            manifest,
-            prev_count,
-            active_count,
-            prev_wildcard_count=prev_wildcard_count,
-            active_wildcard_count=active_wildcard_count,
-            prev_wildcard_roots=prev_wildcard_roots,
-        )
+        if not environment_changed:
+            check_mass_drop(
+                cfg,
+                manifest,
+                prev_count,
+                active_count,
+                prev_wildcard_count=prev_wildcard_count,
+                active_wildcard_count=active_wildcard_count,
+                prev_wildcard_roots=prev_wildcard_roots,
+            )
 
-        apply_and_reload(cfg, rendered_files, cert_files, reload_nginx=reload_nginx)
+        try:
+            apply_and_reload(cfg, rendered_files, cert_files, reload_nginx=reload_nginx)
+        except BaseException:
+            if environment_changed:
+                _activate_fail_closed(cfg, reload_nginx)
+            raise
         save_state(
             state_path,
             {
                 "etag": etag or f'"{manifest.get("version", "")}"',
                 "version": str(manifest.get("version") or ""),
+                "certificate_environment": environment,
+                "environment_transition_pending": False,
                 "domain_count": active_count,
                 "unresolved_hosts": sorted(unresolved_hosts),
                 "wildcard_count": active_wildcard_count,

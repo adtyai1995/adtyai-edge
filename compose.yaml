@@ -24,6 +24,11 @@ services:
     volumes:
       # 非持久普通磁盘缓存卷（可随时清空重建；严禁放 tmpfs 以免静态缓存吃光内存）
       - edge_cache:/var/cache/nginx
+      # 同一节点的回源客户端凭据供 Nginx 与清单同步共用。准备阶段可挂载空目录。
+      - type: bind
+        source: ${ORIGIN_CLIENT_DIR:-/etc/adtyai-edge/origin-client}
+        target: /etc/adty-origin-client
+        read_only: true
     env_file:
       - .env
     logging:
